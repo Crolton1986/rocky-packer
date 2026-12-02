@@ -1,6 +1,9 @@
 locals {
   image_date = var.image_date != "" ? var.image_date : formatdate("YYYYMMDD", timestamp())
-  image_name = "${var.image_name_prefix}-${var.rocky_minor}-cis-${local.image_date}"
+  # Fill the {minor}, {level} and {date} placeholders in var.image_name.
+  name_minor = replace(var.image_name, "{minor}", var.rocky_minor)
+  name_level = replace(local.name_minor, "{level}", "${var.cis_level}")
+  image_name = replace(local.name_level, "{date}", local.image_date)
   build_dir  = "/home/packer/build"
   repo_root  = abspath("${path.root}/../..")
 

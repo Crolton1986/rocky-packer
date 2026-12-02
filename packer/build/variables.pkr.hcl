@@ -23,9 +23,18 @@ variable "rocky_minor" {
   }
 }
 
-variable "image_name_prefix" {
-  type    = string
-  default = "rocky"
+variable "image_name" {
+  type        = string
+  default     = "rocky-{minor}-cis-l{level}-{date}"
+  description = <<-EOT
+    Name of the published image. Placeholders: {minor} (e.g. 10.3), {level} (CIS level 1 or 2),
+    {date} (YYYYMMDD, UTC). Everything else is literal. A fixed name without {date} collides
+    with the previous build unless force_deregister = true.
+  EOT
+  validation {
+    condition     = can(regex("^([A-Za-z0-9._-]|\\{(minor|level|date)\\})+$", var.image_name)) && length(var.image_name) <= 80
+    error_message = "The image_name may only use letters, digits, '.', '_', '-' and the placeholders {minor}, {level}, {date}, up to 80 characters."
+  }
 }
 
 variable "image_date" {

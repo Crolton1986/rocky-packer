@@ -6,6 +6,9 @@ cluster_name     = "cluster-01"
 subnet_name      = "build-subnet"
 
 # Optional
+# Image name. Placeholders: {minor} {level} {date}. A fixed name such as "rocky10-cis-latest"
+# needs force_deregister = true, or the next build stops because the name already exists.
+# image_name       = "rocky-{minor}-cis-l{level}-{date}"
 # cis_level        = 2
 # ntp_servers      = ["ntp1.example.internal", "ntp2.example.internal"]
 # repo_mirror_url  = "https://mirror.example.internal/rocky"

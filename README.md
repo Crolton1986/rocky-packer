@@ -5,7 +5,8 @@ newest official GenericCloud image, patches it, applies the CIS Server benchmark
 OpenSCAP, generalizes it, publishes it to the Prism Central image service, then boots two
 clones to prove it works. Every build leaves a manifest and an OpenSCAP report.
 
-Images are named `rocky-10.<minor>-cis-YYYYMMDD`, for example `rocky-10.3-cis-20261202`.
+Images are named `rocky-10.<minor>-cis-l<level>-YYYYMMDD` by default, for example
+`rocky-10.3-cis-l1-20261202`. Set `image_name` in your var file to call them anything else.
 
 ## What you get
 
@@ -175,8 +176,8 @@ Prism. If it passes, your tools are in order.
 ```
 
 What happens: Prism Central imports the base image, a temporary VM named
-`packer-rocky-10.x-cis-YYYYMMDD` boots, gets patched and hardened, and is captured as the
-image `rocky-10.x-cis-YYYYMMDD`. Then two test VMs (`packer-verify-a-...`,
+`packer-rocky-10.x-cis-l1-YYYYMMDD` boots, gets patched and hardened, and is captured as the
+image `rocky-10.x-cis-l1-YYYYMMDD` (or your `image_name`). Then two test VMs (`packer-verify-a-...`,
 `packer-verify-b-...`) boot from the new image, get checked and are deleted. Plan for 30 to
 60 minutes. The run ends with `verify passed` and the image is ready in Prism under
 Images. If anything fails, the script stops with an error and Packer deletes its VMs.
@@ -292,7 +293,7 @@ username `X-ntnx-api-key` and the key as the password, which is how the Nutanix 
 | `lv_layout` | see `packer/build/variables.pkr.hcl` | Separate filesystems: mount, size, options |
 | `cpu`, `memory_mb` | `2`, `4096` | Build VM size (not baked into the image) |
 | `boot_type` | `uefi` | `legacy`, `uefi` or `secure_boot` |
-| `image_name_prefix` | `rocky` | First part of the image name |
+| `image_name` | `rocky-{minor}-cis-l{level}-{date}` | Image name; placeholders `{minor}`, `{level}`, `{date}`. A fixed name (no `{date}`) needs `force_deregister = true` to replace last month's image |
 | `force_deregister` | `false` | Replace an image with the same name instead of failing |
 | `enable_hooks` | `false` | Run `hooks/*.sh` before hardening, see [hooks/README.md](hooks/README.md) |
 | `nutanix_port` | `9440` | Prism Central port |
@@ -306,7 +307,7 @@ itself, so that URL must be reachable from Prism Central.
 ## Deploying from Prism Central
 
 1. VMs, Create VM. Pick the cluster, at least 1 vCPU and 2 GiB RAM.
-2. Disks: Attach Disk, type Disk, operation Clone from Image, choose `rocky-10.x-cis-YYYYMMDD`.
+2. Disks: Attach Disk, type Disk, operation Clone from Image, choose `rocky-10.x-cis-l1-YYYYMMDD`.
    A larger disk shows up as free space in the root VG; extend whichever LV needs it
    (`growpart /dev/sda <n> && pvresize ... && lvextend -r -L +10G <vg>/var`).
 3. Set the VM timezone to UTC (see [PITFALLS](docs/PITFALLS.md)).
@@ -333,7 +334,7 @@ provider "nutanix" {} # reads NUTANIX_ENDPOINT, NUTANIX_USERNAME, NUTANIX_PASSWO
 
 data "nutanix_cluster" "this" { name = "cluster-01" }
 data "nutanix_subnet" "this" { subnet_name = "app-subnet" }
-data "nutanix_image" "rocky" { image_name = "rocky-10.3-cis-20261202" }
+data "nutanix_image" "rocky" { image_name = "rocky-10.3-cis-l1-20261202" }
 
 resource "nutanix_virtual_machine" "app" {
   name                 = "app-01"
