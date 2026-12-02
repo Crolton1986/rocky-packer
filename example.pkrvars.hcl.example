@@ -1,8 +1,9 @@
-# Copy to site.pkrvars.hcl (gitignored) and fill in. Credentials never go here:
-# export NUTANIX_ENDPOINT, NUTANIX_USERNAME and NUTANIX_PASSWORD instead.
+# Copy to site.pkrvars.hcl (gitignored) and fill in. Secrets never go here: set
+# NUTANIX_API_KEY (or NUTANIX_USERNAME and NUTANIX_PASSWORD) in the environment instead.
 
-cluster_name = "cluster-01"
-subnet_name  = "build-subnet"
+nutanix_endpoint = "prism-central.example.internal" # Prism Central FQDN or IP, no https://
+cluster_name     = "cluster-01"
+subnet_name      = "build-subnet"
 
 # Optional
 # cis_level        = 2
@@ -12,4 +13,5 @@ subnet_name  = "build-subnet"
 # boot_type        = "uefi"
 # force_deregister = false
 # enable_hooks     = false
+# nutanix_port     = 9440
 # nutanix_insecure = false

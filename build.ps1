@@ -9,8 +9,9 @@
 
   Needs PowerShell 7.3+, Git for Windows (its bundled gpg.exe checks signatures) and
   ssh-keygen.exe (Windows OpenSSH client).
-  Credentials come from the environment: NUTANIX_ENDPOINT plus either NUTANIX_API_KEY
-  (service account) or NUTANIX_USERNAME and NUTANIX_PASSWORD.
+  Credentials come from the environment: NUTANIX_API_KEY (service account) or
+  NUTANIX_USERNAME and NUTANIX_PASSWORD. The Prism Central address goes in the var file
+  (nutanix_endpoint) or NUTANIX_ENDPOINT.
 
 .EXAMPLE
   ./build.ps1 -VarFile .\site.pkrvars.hcl

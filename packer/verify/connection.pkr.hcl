@@ -1,8 +1,13 @@
-# Prism Central connection. Values come from the environment only.
+# Prism Central connection. The address can live in your var file; the username, password
+# or API key come from the environment only.
 variable "nutanix_endpoint" {
   type        = string
   default     = env("NUTANIX_ENDPOINT")
-  description = "Prism Central FQDN or IP (env NUTANIX_ENDPOINT)."
+  description = "Prism Central FQDN or IP. Set it in your var file or with env NUTANIX_ENDPOINT."
+  validation {
+    condition     = length(trimspace(var.nutanix_endpoint)) > 0
+    error_message = "Set nutanix_endpoint in your var file or the NUTANIX_ENDPOINT environment variable."
+  }
 }
 
 variable "nutanix_username" {

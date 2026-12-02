@@ -6,8 +6,8 @@
 #   ./build.sh --lint      # fmt, validate and shellcheck only; no Nutanix access needed
 #
 # Needs: bash, curl, gpg, ssh-keygen, unzip, sha256sum. Credentials come from the
-# environment: NUTANIX_ENDPOINT plus either NUTANIX_API_KEY (service account) or
-# NUTANIX_USERNAME and NUTANIX_PASSWORD.
+# environment: NUTANIX_API_KEY (service account) or NUTANIX_USERNAME and NUTANIX_PASSWORD.
+# The Prism Central address goes in the var file (nutanix_endpoint) or NUTANIX_ENDPOINT.
 set -Eeuo pipefail
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)

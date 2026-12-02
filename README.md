@@ -64,7 +64,8 @@ The same two commands work in PowerShell. To update later, run `git pull` in tha
 
 ### 2. Create your settings file
 
-Copy the example and fill in your cluster and subnet names (as they appear in Prism):
+Copy the example and fill in your Prism Central address and your cluster and subnet names
+(as they appear in Prism):
 
 ```bash
 cp example.pkrvars.hcl.example site.pkrvars.hcl
@@ -75,16 +76,17 @@ Copy-Item example.pkrvars.hcl.example site.pkrvars.hcl
 notepad site.pkrvars.hcl
 ```
 
-Only `cluster_name` and `subnet_name` are required. Everything else is optional and listed
-under [Variables](#variables). `site.pkrvars.hcl` is gitignored, so it never gets committed.
+Required: `nutanix_endpoint` (FQDN or IP, no `https://`), `cluster_name` and `subnet_name`.
+Everything else is optional and listed under [Variables](#variables). `site.pkrvars.hcl` is
+gitignored, so it never gets committed. Never put the API key or password in it.
 
 ### 3. Set your Prism Central credentials
 
 Credentials live in environment variables for the current terminal window only, never in
 a file. Close the window and they are gone; open a new one and you set them again.
 
-Replace `prism-central.example.internal` with your Prism Central address. The last line of
-each block asks for the secret: run it, paste or type the API key (or password) at the
+The Prism Central address is already in `site.pkrvars.hcl` from step 2, so only the secret
+goes here. The last line of each block asks for it: run it, paste or type the API key (or password) at the
 prompt and press Enter. Nothing shows on screen while you type. That keeps the secret out
 of your shell history.
 
@@ -98,8 +100,7 @@ Accounts) and give it a role that can create and delete VMs and images on the cl
 Windows (PowerShell 7):
 
 ```powershell
-$env:NUTANIX_ENDPOINT = 'prism-central.example.internal'
-$env:NUTANIX_API_KEY  = Read-Host 'API key' -MaskInput
+$env:NUTANIX_API_KEY = Read-Host 'API key' -MaskInput
 ```
 
 ```text
@@ -109,7 +110,6 @@ API key: ****************        <- paste the key here, then Enter
 Linux / macOS:
 
 ```bash
-export NUTANIX_ENDPOINT=prism-central.example.internal
 read -rsp 'API key: ' NUTANIX_API_KEY && export NUTANIX_API_KEY && echo
 ```
 
@@ -120,7 +120,6 @@ Replace `svc-packer` with your Prism Central user name.
 Windows (PowerShell 7):
 
 ```powershell
-$env:NUTANIX_ENDPOINT = 'prism-central.example.internal'
 $env:NUTANIX_USERNAME = 'svc-packer'
 $env:NUTANIX_PASSWORD = Read-Host 'Prism password' -MaskInput
 ```
@@ -132,7 +131,6 @@ Prism password: ********        <- type the password here, then Enter
 Linux / macOS:
 
 ```bash
-export NUTANIX_ENDPOINT=prism-central.example.internal
 export NUTANIX_USERNAME=svc-packer
 read -rsp 'Prism password: ' NUTANIX_PASSWORD && export NUTANIX_PASSWORD && echo
 ```
@@ -229,13 +227,12 @@ Most installs have them already (Manage Jenkins, Plugins, Installed).
 ### 2. Credentials
 
 Manage Jenkins, Credentials, pick a store and domain (for example System, Global), then
-Add Credentials three times. The IDs must match exactly, or edit them in the Jenkinsfile.
+Add Credentials twice. The IDs must match exactly, or edit them in the Jenkinsfile.
 
 | Kind | ID | What to enter |
 |---|---|---|
 | Secret text | `nutanix-api-key` | The service account's API key in the Secret field |
-| Secret text | `nutanix-endpoint` | Your Prism Central address, e.g. `prism-central.example.internal` |
-| Secret file | `rocky-pkrvars` | Upload your filled-in `site.pkrvars.hcl` (from quickstart step 2) |
+| Secret file | `rocky-pkrvars` | Upload your filled-in `site.pkrvars.hcl` (from quickstart step 2); it carries the Prism Central address |
 
 Using a user name and password instead of an API key: add a **Username with password**
 credential with ID `nutanix-pc`, then in the Jenkinsfile replace the
@@ -276,13 +273,16 @@ with that day's date; old images stay in Prism until you delete them.
 
 ## Variables
 
-Credentials: `NUTANIX_ENDPOINT` plus either `NUTANIX_API_KEY` (service account) or
-`NUTANIX_USERNAME` and `NUTANIX_PASSWORD`. With an API key the wrappers pass the fixed
+Credentials come from the environment only: `NUTANIX_API_KEY` (service account) or
+`NUTANIX_USERNAME` and `NUTANIX_PASSWORD`. The Prism Central address goes in your var file
+(`nutanix_endpoint`); a `NUTANIX_ENDPOINT` environment variable also works and is used when the
+var file doesn't set it. With an API key the wrappers pass the fixed
 username `X-ntnx-api-key` and the key as the password, which is how the Nutanix plugin
 (v1.1.4 and later) authenticates service accounts. If you call Packer directly, do the same.
 
 | Variable | Default | Purpose |
 |---|---|---|
+| `nutanix_endpoint` | required | Prism Central FQDN or IP (or env `NUTANIX_ENDPOINT`) |
 | `cluster_name` | required | AHV cluster for the temporary build and verify VMs |
 | `subnet_name` | required | Subnet for those VMs (DHCP or IPAM, reachable over SSH) |
 | `cis_level` | `1` | CIS Server level, `1` or `2` |
