@@ -65,11 +65,11 @@ function Find-Gpg {
 }
 
 function Test-GpgSignature([string]$KeyFile, [string]$Fpr, [string]$Sig, [string]$Data) {
-  # Git's gpg is an MSYS build; forward slashes keep its path handling simple.
-  $KeyFile, $Sig, $Data = @($KeyFile, $Sig, $Data) -replace '\\', '/'
+  # Git's gpg is an MSYS build and treats 'C:/x' as a relative path, so hand it /c/x.
+  $msys = { param($p) if ($IsWindows) { $p -replace '^([A-Za-z]):', { '/' + $_.Groups[1].Value.ToLower() } -replace '\\', '/' } else { $p } }
   $home_ = Join-Path $Work ("gnupg-" + [guid]::NewGuid().ToString('N'))
   New-Item -ItemType Directory $home_ | Out-Null
-  $home_ = $home_ -replace '\\', '/'
+  $KeyFile, $Sig, $Data, $home_ = @($KeyFile, $Sig, $Data, $home_) | ForEach-Object { & $msys $_ }
   $imp = & $Gpg --homedir $home_ --batch --import $KeyFile 2>&1
   if ($LASTEXITCODE -ne 0) { Write-Warning "gpg --import failed ($LASTEXITCODE):`n$($imp -join "`n")"; return $false }
   $out = & $Gpg --homedir $home_ --batch --status-fd 1 --verify $Sig $Data 2>&1
