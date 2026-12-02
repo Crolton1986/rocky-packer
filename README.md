@@ -21,52 +21,115 @@ Images are named `rocky-10.<minor>-cis-YYYYMMDD`, for example `rocky-10.3-cis-20
 
 ## Quickstart
 
-You need network access to Prism Central and to the internet (or your mirrors), and a
-subnet with DHCP where the build VM can reach back to you over SSH.
+### Before you start
 
-Linux or macOS: `bash`, `curl`, `gpg`, `ssh-keygen`, `unzip`, `sha256sum`.
-Windows: PowerShell 7.3+, Git for Windows (the script uses the `gpg.exe` it ships in
-`Git\usr\bin`, no separate install) and the built-in OpenSSH client (`ssh-keygen.exe`).
+Prism Central side:
 
-Packer does not need to be installed. The wrappers download the newest release, check its
-signature against HashiCorp's key in `keys/`, and keep it in `.tools/`.
+- A Prism Central user (or service account) that can create VMs and images on the cluster.
+- A cluster whose CPUs support x86-64-v3 ([PITFALLS](docs/PITFALLS.md) has a quick check).
+- A subnet with DHCP (or IPAM) where the temporary build VM gets an address your machine
+  can reach over SSH (port 22).
+- Prism Central needs internet access to download the Rocky base image, or a mirror
+  (see `ROCKY_IMAGE_DIR_URL` below).
 
-1. Create your var file:
+Your machine (or the Jenkins agent):
 
-   ```bash
-   cp example.pkrvars.hcl.example site.pkrvars.hcl
-   ```
+- Windows: Git for Windows and PowerShell 7.3 or newer. Both install with winget:
 
-2. Set credentials in the environment (never in a file in this repo).
+  ```powershell
+  winget install --id Git.Git -e
+  winget install --id Microsoft.PowerShell -e
+  ```
 
-   Linux:
+  The script uses the `gpg.exe` that ships with Git and the OpenSSH client built into
+  Windows 10/11. Run everything below from **PowerShell 7** (`pwsh`), not the older
+  "Windows PowerShell" 5.1.
+- Linux or macOS: `git`, `bash`, `curl`, `gpg`, `ssh-keygen`, `unzip`, `sha256sum`.
 
-   ```bash
-   export NUTANIX_ENDPOINT=prism-central.example.internal NUTANIX_USERNAME=svc-packer
-   read -rsp 'Prism password: ' NUTANIX_PASSWORD && export NUTANIX_PASSWORD
-   ```
+You don't need to install Packer. The scripts download the newest release, check
+HashiCorp's signature on it and keep it in `.tools/` inside the repo.
 
-   Windows:
+### 1. Get the repo
 
-   ```powershell
-   $env:NUTANIX_ENDPOINT = 'prism-central.example.internal'
-   $env:NUTANIX_USERNAME = 'svc-packer'
-   $env:NUTANIX_PASSWORD = Read-Host 'Prism password' -MaskInput
-   ```
+```bash
+git clone https://github.com/crolton1986/rocky-packer.git
+cd rocky-packer
+```
 
-3. Build and verify:
+The same two commands work in PowerShell. To update later, run `git pull` in that folder.
 
-   ```bash
-   ./build.sh -var-file site.pkrvars.hcl
-   ```
+### 2. Create your settings file
 
-   ```powershell
-   ./build.ps1 -VarFile .\site.pkrvars.hcl
-   ```
+Copy the example and fill in your cluster and subnet names (as they appear in Prism):
 
-A build takes roughly 30 to 60 minutes, most of it `dnf upgrade`, OpenSCAP and AIDE.
-Other modes: `--skip-verify` / `-SkipVerify`, `--verify-only <image>` / `-VerifyOnly <image>`,
-and `./build.sh --lint` for formatting, validation and shellcheck without touching Nutanix.
+```bash
+cp example.pkrvars.hcl.example site.pkrvars.hcl
+```
+
+```powershell
+Copy-Item example.pkrvars.hcl.example site.pkrvars.hcl
+notepad site.pkrvars.hcl
+```
+
+Only `cluster_name` and `subnet_name` are required. Everything else is optional and listed
+under [Variables](#variables). `site.pkrvars.hcl` is gitignored, so it never gets committed.
+
+### 3. Set your Prism Central credentials
+
+Credentials go in environment variables for the current terminal session only, never in a
+file.
+
+```bash
+export NUTANIX_ENDPOINT=prism-central.example.internal NUTANIX_USERNAME=svc-packer
+read -rsp 'Prism password: ' NUTANIX_PASSWORD && export NUTANIX_PASSWORD
+```
+
+```powershell
+$env:NUTANIX_ENDPOINT = 'prism-central.example.internal'
+$env:NUTANIX_USERNAME = 'svc-packer'
+$env:NUTANIX_PASSWORD = Read-Host 'Prism password' -MaskInput
+```
+
+If Prism Central uses a self-signed certificate, add `nutanix_insecure = true` to your
+settings file while testing, or better, trust its CA on your machine.
+
+### 4. Check your setup (optional, about a minute)
+
+```bash
+./build.sh --lint
+```
+
+```powershell
+./build.ps1 -Lint
+```
+
+This downloads Packer and the Nutanix plugin and validates the templates without touching
+Prism. If it passes, your tools are in order.
+
+### 5. Build
+
+```bash
+./build.sh -var-file site.pkrvars.hcl
+```
+
+```powershell
+./build.ps1 -VarFile .\site.pkrvars.hcl
+```
+
+What happens: Prism Central imports the base image, a temporary VM named
+`packer-rocky-10.x-cis-YYYYMMDD` boots, gets patched and hardened, and is captured as the
+image `rocky-10.x-cis-YYYYMMDD`. Then two test VMs (`packer-verify-a-...`,
+`packer-verify-b-...`) boot from the new image, get checked and are deleted. Plan for 30 to
+60 minutes. The run ends with `verify passed` and the image is ready in Prism under
+Images. If anything fails, the script stops with an error and Packer deletes its VMs.
+
+Other modes:
+
+| Linux | Windows | What it does |
+|---|---|---|
+| `--skip-verify` | `-SkipVerify` | Build only, no test VMs |
+| `--verify-only <image>` | `-VerifyOnly <image>` | Test an existing image |
+| `--lint` | `-Lint` | Format and validation checks only |
 
 ### Output
 

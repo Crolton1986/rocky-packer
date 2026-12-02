@@ -13,12 +13,15 @@
 
 .EXAMPLE
   ./build.ps1 -VarFile .\site.pkrvars.hcl
+.EXAMPLE
+  ./build.ps1 -Lint    # fmt and validate only, no Nutanix access needed
 #>
 #Requires -Version 7.3
 [CmdletBinding()]
 param(
   [string]$VarFile,
   [switch]$SkipVerify,
+  [switch]$Lint,
   [string]$VerifyOnly
 )
 $ErrorActionPreference = 'Stop'
@@ -144,6 +147,25 @@ try {
   New-Item -ItemType Directory -Force $Out | Out-Null
   $Packer = Get-Packer
   $keyArgs = New-BuildKey
+
+  if ($Lint) {
+    # Placeholder values only; nothing here talks to Prism Central.
+    foreach ($n in 'NUTANIX_ENDPOINT', 'NUTANIX_USERNAME', 'NUTANIX_PASSWORD') {
+      if (-not [Environment]::GetEnvironmentVariable($n)) { [Environment]::SetEnvironmentVariable($n, 'lint.example.invalid') }
+    }
+    $common = $keyArgs + @('-var', 'cluster_name=lint', '-var', 'subnet_name=lint')
+    $baseVars = @('-var', 'base_image_url=https://example.invalid/base.qcow2', '-var', "base_image_sha256=$('0' * 64)", '-var', 'rocky_minor=10.0')
+    Invoke-Native $Packer @('fmt', '-check', '-recursive', '-diff', (Join-Path $Root 'packer'))
+    Invoke-Native $Packer @('init', (Join-Path $Root 'packer/build'))
+    Invoke-Native $Packer (@('validate') + $common + $baseVars + @((Join-Path $Root 'packer/build')))
+    Invoke-Native $Packer (@('validate') + $common + $baseVars + @('-var', 'cis_level=2', (Join-Path $Root 'packer/build')))
+    Invoke-Native $Packer (@('validate') + $common + @('-var', 'image_name=lint', (Join-Path $Root 'packer/verify')))
+    if ((Get-FileHash (Join-Path $Root 'packer/build/connection.pkr.hcl')).Hash -ne (Get-FileHash (Join-Path $Root 'packer/verify/connection.pkr.hcl')).Hash) {
+      Die 'packer/build/connection.pkr.hcl and packer/verify/connection.pkr.hcl differ'
+    }
+    Log 'lint passed (shellcheck runs in build.sh --lint and CI)'
+    return
+  }
 
   if ($VerifyOnly) {
     $imageName = $VerifyOnly; $base = $null
