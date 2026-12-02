@@ -70,10 +70,10 @@ function Test-GpgSignature([string]$KeyFile, [string]$Fpr, [string]$Sig, [string
   $home_ = Join-Path $Work ("gnupg-" + [guid]::NewGuid().ToString('N'))
   New-Item -ItemType Directory $home_ | Out-Null
   $KeyFile, $Sig, $Data, $home_ = @($KeyFile, $Sig, $Data, $home_) | ForEach-Object { & $msys $_ }
-  $imp = & $Gpg --homedir $home_ --batch --import $KeyFile 2>&1
-  if ($LASTEXITCODE -ne 0) { Write-Warning "gpg --import failed ($LASTEXITCODE):`n$($imp -join "`n")"; return $false }
-  $out = & $Gpg --homedir $home_ --batch --status-fd 1 --verify $Sig $Data 2>&1
-  if ($LASTEXITCODE -ne 0) { Write-Warning "gpg --verify failed ($LASTEXITCODE):`n$($out -join "`n")"; return $false }
+  # Public keys only: skip gpg-agent (it often can't start under Git's MSYS gpg) and judge by the verify result.
+  $imp = & $Gpg --homedir $home_ --batch --no-autostart --import $KeyFile 2>&1
+  $out = & $Gpg --homedir $home_ --batch --no-autostart --status-fd 1 --verify $Sig $Data 2>&1
+  if ($LASTEXITCODE -ne 0) { Write-Warning "gpg --import said:`n$($imp -join "`n")`ngpg --verify failed ($LASTEXITCODE):`n$($out -join "`n")"; return $false }
   $valid = $out | ForEach-Object { "$_".Trim() } | Where-Object { $_ -match '^\[GNUPG:\] VALIDSIG ' } | ForEach-Object { ($_ -split ' ')[-1] }
   if ($valid -notcontains $Fpr) { Write-Warning "no VALIDSIG for $Fpr. gpg said:`n$($out -join "`n")" }
   return ($valid -contains $Fpr)
