@@ -25,15 +25,15 @@ variable "rocky_minor" {
 
 variable "image_name" {
   type        = string
-  default     = "rocky-{minor}-cis-l{level}-{date}"
+  default     = "rocky-{minor}-cis-l{level}-{date}-{time}"
   description = <<-EOT
     Name of the published image. Placeholders: {minor} (e.g. 10.3), {level} (CIS level 1 or 2),
-    {date} (YYYYMMDD, UTC). Everything else is literal. A fixed name without {date} collides
-    with the previous build unless force_deregister = true.
+    {date} (YYYYMMDD, UTC), {time} (HHMM, UTC). Everything else is literal. A fixed name
+    without {date} and {time} collides with the previous build unless force_deregister = true.
   EOT
   validation {
-    condition     = can(regex("^([A-Za-z0-9._-]|\\{(minor|level|date)\\})+$", var.image_name)) && length(var.image_name) <= 80
-    error_message = "The image_name may only use letters, digits, '.', '_', '-' and the placeholders {minor}, {level}, {date}, up to 80 characters."
+    condition     = can(regex("^([A-Za-z0-9._-]|\\{(minor|level|date|time)\\})+$", var.image_name)) && length(var.image_name) <= 80
+    error_message = "The image_name may only use letters, digits, '.', '_', '-' and the placeholders {minor}, {level}, {date}, {time}, up to 80 characters."
   }
 }
 
@@ -41,6 +41,12 @@ variable "image_date" {
   type        = string
   default     = ""
   description = "YYYYMMDD used in the image name. Empty means today (UTC)."
+}
+
+variable "image_time" {
+  type        = string
+  default     = ""
+  description = "HHMM used in the image name. Empty means now (UTC)."
 }
 
 variable "force_deregister" {

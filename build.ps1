@@ -180,11 +180,13 @@ try {
     $imageName = $VerifyOnly; $base = $null
   } else {
     $base = Resolve-Base
-    $date = (Get-Date).ToUniversalTime().ToString('yyyyMMdd')
+    $now = (Get-Date).ToUniversalTime()
+    $date = $now.ToString('yyyyMMdd')
+    $time = $now.ToString('HHmm')
     Invoke-Native $Packer @('init', '-upgrade', (Join-Path $Root 'packer/build'))
     Invoke-Native $Packer (@('build', '-timestamp-ui') + (Get-VarFileArgs) + $keyArgs + @(
         '-var', "output_dir=$Out", '-var', "base_image_url=$($base.Url)", '-var', "base_image_sha256=$($base.Sha)",
-        '-var', "rocky_minor=$($base.Minor)", '-var', "image_date=$date", (Join-Path $Root 'packer/build')))
+        '-var', "rocky_minor=$($base.Minor)", '-var', "image_date=$date", '-var', "image_time=$time", (Join-Path $Root 'packer/build')))
     $manifest = Get-Content (Join-Path $Out 'packer-manifest.json') -Raw | ConvertFrom-Json
     $imageName = $manifest.builds[-1].custom_data.image_name
     if (-not $imageName) { Die 'image name not found in packer-manifest.json' }

@@ -116,11 +116,11 @@ make_key() {
 }
 
 run_build() {
-  local date; date=$(date -u +%Y%m%d)
+  local now date time; now=$(date -u +%Y%m%d-%H%M); date=${now%-*}; time=${now#*-}
   "$PACKER" init -upgrade "$ROOT/packer/build"
   "$PACKER" build -timestamp-ui ${var_file:+-var-file="$var_file"} "${KEY_ARGS[@]}" ${LEVEL_ARGS[@]+"${LEVEL_ARGS[@]}"} \
     -var "output_dir=$OUT" -var "base_image_url=$BASE_URL" -var "base_image_sha256=$BASE_SHA" \
-    -var "rocky_minor=$ROCKY_MINOR" -var "image_date=$date" "$ROOT/packer/build"
+    -var "rocky_minor=$ROCKY_MINOR" -var "image_date=$date" -var "image_time=$time" "$ROOT/packer/build"
   IMAGE_NAME=$(grep -oE '"image_name": *"[^"]+"' "$OUT/packer-manifest.json" | tail -1 | cut -d'"' -f4)
   [[ -n $IMAGE_NAME ]] || die "image name not found in packer-manifest.json"
   log "published $IMAGE_NAME"

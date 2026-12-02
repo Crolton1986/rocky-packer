@@ -1,9 +1,11 @@
 locals {
   image_date = var.image_date != "" ? var.image_date : formatdate("YYYYMMDD", timestamp())
-  # Fill the {minor}, {level} and {date} placeholders in var.image_name.
+  image_time = var.image_time != "" ? var.image_time : formatdate("hhmm", timestamp())
+  # Fill the {minor}, {level}, {date} and {time} placeholders in var.image_name.
   name_minor = replace(var.image_name, "{minor}", var.rocky_minor)
   name_level = replace(local.name_minor, "{level}", "${var.cis_level}")
-  image_name = replace(local.name_level, "{date}", local.image_date)
+  name_date  = replace(local.name_level, "{date}", local.image_date)
+  image_name = replace(local.name_date, "{time}", local.image_time)
   build_dir  = "/home/packer/build"
   repo_root  = abspath("${path.root}/../..")
 
@@ -62,7 +64,7 @@ source "nutanix" "rocky10" {
   ssh_timeout          = "20m"
 
   image_name           = local.image_name
-  image_description    = "Rocky Linux ${var.rocky_minor}, CIS Server L${var.cis_level} (OpenSCAP SSG), cloud-init ConfigDrive/NoCloud. Built ${local.image_date}."
+  image_description    = "Rocky Linux ${var.rocky_minor}, CIS Server L${var.cis_level} (OpenSCAP SSG), cloud-init ConfigDrive/NoCloud. Built ${local.image_date}-${local.image_time} UTC."
   force_deregister     = var.force_deregister
   fail_if_image_exists = !var.force_deregister
 

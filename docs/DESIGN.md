@@ -26,7 +26,7 @@ build.sh / build.ps1
        90 generalize dnf cache, stage image-finalize
        shutdown      image-finalize: delete build user, cloud-init clean, machine-id,
                      host keys, logs, leases, history; power off
-       Packer captures the disk as image rocky-10.<minor>-cis-l<level>-YYYYMMDD (image_name)
+       Packer captures the disk as image rocky-10.<minor>-cis-l<level>-YYYYMMDD-HHMM (image_name)
   5. packer build packer/verify
        two VMs from the new image, example user-data with hostnames verify-a / verify-b
        scripts/verify/checks.sh on each, OpenSCAP report, results downloaded, no image made
