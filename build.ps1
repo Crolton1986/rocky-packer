@@ -1,0 +1,172 @@
+<#
+.SYNOPSIS
+  Build, publish and verify the Rocky Linux 10 CIS image on Nutanix AHV (Windows wrapper).
+
+.DESCRIPTION
+  Same steps as build.sh: get the latest Packer (signature checked), resolve the newest
+  Rocky 10 GenericCloud-LVM image and verify its signed CHECKSUM, build, then boot two
+  clones and check them.
+
+  Needs PowerShell 7+, gpg.exe (Gpg4win) and ssh-keygen.exe (Windows OpenSSH client) on PATH.
+  Credentials come from the environment: NUTANIX_ENDPOINT, NUTANIX_USERNAME, NUTANIX_PASSWORD.
+
+.EXAMPLE
+  ./build.ps1 -VarFile .\site.pkrvars.hcl
+#>
+#Requires -Version 7.3
+[CmdletBinding()]
+param(
+  [string]$VarFile,
+  [switch]$SkipVerify,
+  [string]$VerifyOnly
+)
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+
+$Root = $PSScriptRoot
+$Out = if ($env:OUTPUT_DIR) { $env:OUTPUT_DIR } else { Join-Path $Root 'output' }
+$Tools = Join-Path $Root '.tools'
+$ImageDirUrl = if ($env:ROCKY_IMAGE_DIR_URL) { $env:ROCKY_IMAGE_DIR_URL } else { 'https://dl.rockylinux.org/pub/rocky/10/images/x86_64' }
+$RockyFpr = 'FC226859C0860BF0DDB95B085B106C736FEDFC85'
+$HashicorpFpr = 'C874011F0AB405110D02105534365D9472D7468F'
+
+function Log([string]$m) { Write-Host "==> $m" }
+function Die([string]$m) { throw "ERROR: $m" }
+function Need([string]$c) { if (-not (Get-Command $c -ErrorAction SilentlyContinue)) { Die "$c is required on PATH" } }
+
+# Run a native command and stop on a non-zero exit code.
+function Invoke-Native([string]$Exe, [string[]]$Arguments) {
+  & $Exe @Arguments
+  if ($LASTEXITCODE -ne 0) { Die "$Exe exited with $LASTEXITCODE" }
+}
+
+function Test-GpgSignature([string]$KeyFile, [string]$Fpr, [string]$Sig, [string]$Data) {
+  $home_ = Join-Path $Work ("gnupg-" + [guid]::NewGuid().ToString('N'))
+  New-Item -ItemType Directory $home_ | Out-Null
+  & gpg --homedir $home_ --batch -q --import $KeyFile 2>$null
+  $status = & gpg --homedir $home_ --batch --status-fd 1 --verify $Sig $Data 2>$null
+  if ($LASTEXITCODE -ne 0) { return $false }
+  $valid = $status | Where-Object { $_ -match '^\[GNUPG:\] VALIDSIG ' } | ForEach-Object { ($_ -split ' ')[-1] }
+  return ($valid -contains $Fpr)
+}
+
+function Get-Packer {
+  $latest = (Invoke-RestMethod 'https://checkpoint-api.hashicorp.com/v1/check/packer').current_version
+  if (-not $latest) { Die 'could not read the current Packer version' }
+  foreach ($p in @('packer', (Join-Path $Tools 'packer.exe'), (Join-Path $Tools 'packer'))) {
+    $cmd = Get-Command $p -ErrorAction SilentlyContinue
+    if ($cmd -and ((& $cmd.Source version | Select-Object -First 1) -eq "Packer v$latest")) {
+      Log "Packer $latest ($($cmd.Source))"; return $cmd.Source
+    }
+  }
+  $os = if ($IsWindows) { 'windows' } elseif ($IsMacOS) { 'darwin' } else { 'linux' }
+  $arch = if ([Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq 'Arm64') { 'arm64' } else { 'amd64' }
+  $base = "https://releases.hashicorp.com/packer/$latest"
+  $zip = "packer_${latest}_${os}_${arch}.zip"
+  Log "downloading Packer $latest"
+  Invoke-WebRequest "$base/$zip" -OutFile (Join-Path $Work $zip)
+  Invoke-WebRequest "$base/packer_${latest}_SHA256SUMS" -OutFile (Join-Path $Work 'SHA256SUMS')
+  Invoke-WebRequest "$base/packer_${latest}_SHA256SUMS.sig" -OutFile (Join-Path $Work 'SHA256SUMS.sig')
+  if (-not (Test-GpgSignature (Join-Path $Root 'keys/hashicorp.asc') $HashicorpFpr (Join-Path $Work 'SHA256SUMS.sig') (Join-Path $Work 'SHA256SUMS'))) {
+    Die 'Packer SHA256SUMS signature check failed'
+  }
+  $expected = (Get-Content (Join-Path $Work 'SHA256SUMS') | Where-Object { $_ -match " $([regex]::Escape($zip))$" }) -split '\s+' | Select-Object -First 1
+  $actual = (Get-FileHash (Join-Path $Work $zip) -Algorithm SHA256).Hash.ToLower()
+  if ($expected -ne $actual) { Die 'Packer checksum mismatch' }
+  New-Item -ItemType Directory -Force $Tools | Out-Null
+  Expand-Archive (Join-Path $Work $zip) -DestinationPath $Tools -Force
+  $exe = if ($IsWindows) { Join-Path $Tools 'packer.exe' } else { Join-Path $Tools 'packer' }
+  Log ((& $exe version | Select-Object -First 1) + " ($exe)")
+  return $exe
+}
+
+function Resolve-Base {
+  $listing = (Invoke-WebRequest "$ImageDirUrl/").Content
+  $name = [regex]::Matches($listing, 'Rocky-10-GenericCloud-LVM-10\.\d+-\d{8}\.\d+\.x86_64\.qcow2(?=")') |
+    ForEach-Object Value | Sort-Object -Unique |
+    Sort-Object { [int]([regex]::Match($_, '-10\.(\d+)-').Groups[1].Value) }, { [regex]::Match($_, '-(\d{8}\.\d+)\.').Groups[1].Value } |
+    Select-Object -Last 1
+  if (-not $name) { Die "no GenericCloud-LVM image found at $ImageDirUrl" }
+  $sumFile = Join-Path $Work 'CHECKSUM'; $ascFile = Join-Path $Work 'CHECKSUM.asc'
+  Invoke-WebRequest "$ImageDirUrl/$name.CHECKSUM" -OutFile $sumFile
+  Invoke-WebRequest "$ImageDirUrl/$name.CHECKSUM.asc" -OutFile $ascFile
+  if (-not (Test-GpgSignature (Join-Path $Root 'keys/RPM-GPG-KEY-Rocky-10') $RockyFpr $ascFile $sumFile)) {
+    Die "CHECKSUM signature for $name did not verify against the Rocky 10 key"
+  }
+  $line = Get-Content $sumFile | Where-Object { $_ -match "^SHA256 \($([regex]::Escape($name))\) = ([0-9a-f]{64})$" } | Select-Object -First 1
+  if (-not $line) { Die "no SHA256 for $name in CHECKSUM" }
+  $sha = ($line -split ' = ')[1]
+  $minor = [regex]::Match($name, '-(10\.\d+)-').Groups[1].Value
+  Log "base $name (sha256 $sha, signature OK)"
+  return @{ Name = $name; Url = "$ImageDirUrl/$name"; Sha = $sha; Minor = $minor }
+}
+
+function New-BuildKey {
+  $dir = Join-Path $Out '.keys'
+  New-Item -ItemType Directory -Force $dir | Out-Null
+  $key = Join-Path $dir 'build_ed25519'
+  Remove-Item "$key*" -Force -ErrorAction SilentlyContinue
+  # PowerShell 7.3+ passes the empty passphrase through as a real empty argument.
+  Invoke-Native 'ssh-keygen' @('-q', '-t', 'ed25519', '-N', '', '-C', 'rocky-packer-build', '-f', $key)
+  return @('-var', "ssh_private_key_file=$key", '-var', "ssh_public_key=$((Get-Content "$key.pub" -Raw).Trim())")
+}
+
+function Get-VarFileArgs { if ($VarFile) { @("-var-file=$((Resolve-Path $VarFile).Path)") } else { @() } }
+
+$Work = Join-Path ([IO.Path]::GetTempPath()) ("rocky-packer-" + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory $Work | Out-Null
+try {
+  foreach ($t in 'gpg', 'ssh-keygen') { Need $t }
+  New-Item -ItemType Directory -Force $Out | Out-Null
+  $Packer = Get-Packer
+  $keyArgs = New-BuildKey
+
+  if ($VerifyOnly) {
+    $imageName = $VerifyOnly; $base = $null
+  } else {
+    $base = Resolve-Base
+    $date = (Get-Date).ToUniversalTime().ToString('yyyyMMdd')
+    Invoke-Native $Packer @('init', '-upgrade', (Join-Path $Root 'packer/build'))
+    Invoke-Native $Packer (@('build', '-timestamp-ui') + (Get-VarFileArgs) + $keyArgs + @(
+        '-var', "output_dir=$Out", '-var', "base_image_url=$($base.Url)", '-var', "base_image_sha256=$($base.Sha)",
+        '-var', "rocky_minor=$($base.Minor)", '-var', "image_date=$date", (Join-Path $Root 'packer/build')))
+    $manifest = Get-Content (Join-Path $Out 'packer-manifest.json') -Raw | ConvertFrom-Json
+    $imageName = $manifest.builds[-1].custom_data.image_name
+    if (-not $imageName) { Die 'image name not found in packer-manifest.json' }
+    Log "published $imageName"
+  }
+
+  if (-not $SkipVerify) {
+    Remove-Item (Join-Path $Out 'verify') -Recurse -Force -ErrorAction SilentlyContinue
+    Invoke-Native $Packer @('init', '-upgrade', (Join-Path $Root 'packer/verify'))
+    Invoke-Native $Packer (@('build', '-timestamp-ui') + (Get-VarFileArgs) + $keyArgs + @(
+        '-var', "output_dir=$Out", '-var', "image_name=$imageName", (Join-Path $Root 'packer/verify')))
+    foreach ($c in 'clone_a', 'clone_b') {
+      $r = Join-Path $Out "verify/$c/result"
+      if (-not (Test-Path $r) -or (Get-Content $r -Raw).Trim() -ne 'PASS') { Die "verify failed on $c, see $Out/verify/$c/checks.txt" }
+    }
+    $a = (Get-Content (Join-Path $Out 'verify/clone_a/machine-id') -Raw).Trim()
+    $b = (Get-Content (Join-Path $Out 'verify/clone_b/machine-id') -Raw).Trim()
+    if (-not $a -or $a -eq $b) { Die "clones share machine-id '$a'; generalize did not work" }
+    $ka = (Get-Content (Join-Path $Out 'verify/clone_a/hostkey') -Raw).Trim()
+    $kb = (Get-Content (Join-Path $Out 'verify/clone_b/hostkey') -Raw).Trim()
+    if ($ka -eq $kb) { Die 'clones share an SSH host key' }
+    Log 'verify passed: both clones PASS, machine-ids and host keys differ'
+  }
+
+  $info = @("image_name=$imageName", "packer=$(& $Packer version | Select-Object -First 1)")
+  $info += (& $Packer plugins installed) | ForEach-Object { "plugin=$_" }
+  if ($base) { $info += "base_image=$($base.Name)", "base_image_sha256=$($base.Sha)" }
+  $info += "verify=$(if ($SkipVerify) { 'skipped' } else { 'passed' })"
+  Set-Content (Join-Path $Out 'build-info.txt') $info
+  $sums = Get-ChildItem $Out -Recurse -File | Where-Object { $_.FullName -notmatch '[\\/]\.keys[\\/]' -and $_.Name -ne 'SHA256SUMS' } |
+    Sort-Object FullName | ForEach-Object {
+      "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower())  ./$([IO.Path]::GetRelativePath($Out, $_.FullName) -replace '\\', '/')"
+    }
+  Set-Content (Join-Path $Out 'SHA256SUMS') $sums
+  Log "artifacts in $Out (build-info.txt, build/, verify/, SHA256SUMS)"
+}
+finally {
+  Remove-Item $Work -Recurse -Force -ErrorAction SilentlyContinue
+  Remove-Item (Join-Path $Out '.keys') -Recurse -Force -ErrorAction SilentlyContinue
+}

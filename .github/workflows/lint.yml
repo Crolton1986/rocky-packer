@@ -1,0 +1,21 @@
+# Static checks only. Builds need Prism Central access, so they run from Jenkins or
+# build.sh/build.ps1 inside your network.
+name: lint
+on:
+  push:
+  pull_request:
+  schedule:
+    - cron: "17 6 1 * *"   # monthly, catches upstream Packer/plugin changes
+permissions:
+  contents: read
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Packer fmt, validate, shellcheck
+        run: ./build.sh --lint
+      - name: Secret scan (tree and full history)
+        run: docker run --rm -v "$PWD:/repo" zricethezav/gitleaks:latest git /repo --redact --verbose
