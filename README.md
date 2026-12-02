@@ -25,8 +25,8 @@ You need network access to Prism Central and to the internet (or your mirrors), 
 subnet with DHCP where the build VM can reach back to you over SSH.
 
 Linux or macOS: `bash`, `curl`, `gpg`, `ssh-keygen`, `unzip`, `sha256sum`.
-Windows: PowerShell 7.3+, [Gpg4win](https://gpg4win.org/) (`gpg.exe` on PATH) and the
-built-in OpenSSH client (`ssh-keygen.exe`).
+Windows: PowerShell 7.3+, Git for Windows (the script uses the `gpg.exe` it ships in
+`Git\usr\bin`, no separate install) and the built-in OpenSSH client (`ssh-keygen.exe`).
 
 Packer does not need to be installed. The wrappers download the newest release, check its
 signature against HashiCorp's key in `keys/`, and keep it in `.tools/`.

@@ -7,7 +7,8 @@
   Rocky 10 GenericCloud-LVM image and verify its signed CHECKSUM, build, then boot two
   clones and check them.
 
-  Needs PowerShell 7+, gpg.exe (Gpg4win) and ssh-keygen.exe (Windows OpenSSH client) on PATH.
+  Needs PowerShell 7.3+, Git for Windows (its bundled gpg.exe checks signatures) and
+  ssh-keygen.exe (Windows OpenSSH client).
   Credentials come from the environment: NUTANIX_ENDPOINT, NUTANIX_USERNAME, NUTANIX_PASSWORD.
 
 .EXAMPLE
@@ -40,11 +41,32 @@ function Invoke-Native([string]$Exe, [string[]]$Arguments) {
   if ($LASTEXITCODE -ne 0) { Die "$Exe exited with $LASTEXITCODE" }
 }
 
+# gpg.exe from PATH, otherwise the copy Git for Windows ships in <Git>\usr\bin.
+function Find-Gpg {
+  $cmd = Get-Command gpg -ErrorAction SilentlyContinue
+  if ($cmd) { return $cmd.Source }
+  $candidates = @()
+  $git = Get-Command git -ErrorAction SilentlyContinue
+  if ($git) {
+    # git.exe lives in <Git>\cmd or <Git>\mingw64\bin; gpg.exe in <Git>\usr\bin.
+    $dir = Split-Path $git.Source
+    $candidates += (Join-Path $dir '..\usr\bin\gpg.exe'), (Join-Path $dir '..\..\usr\bin\gpg.exe')
+  }
+  foreach ($base in $env:ProgramFiles, ${env:ProgramFiles(x86)}, (Join-Path ($env:LOCALAPPDATA ?? '') 'Programs')) {
+    if ($base) { $candidates += Join-Path $base 'Git\usr\bin\gpg.exe' }
+  }
+  foreach ($c in $candidates) { if (Test-Path $c) { return (Resolve-Path $c).Path } }
+  Die 'gpg not found. Install Git for Windows (it includes gpg.exe) or put gpg on PATH.'
+}
+
 function Test-GpgSignature([string]$KeyFile, [string]$Fpr, [string]$Sig, [string]$Data) {
+  # Git's gpg is an MSYS build; forward slashes keep its path handling simple.
+  $KeyFile, $Sig, $Data = @($KeyFile, $Sig, $Data) -replace '\\', '/'
   $home_ = Join-Path $Work ("gnupg-" + [guid]::NewGuid().ToString('N'))
   New-Item -ItemType Directory $home_ | Out-Null
-  & gpg --homedir $home_ --batch -q --import $KeyFile 2>$null
-  $status = & gpg --homedir $home_ --batch --status-fd 1 --verify $Sig $Data 2>$null
+  $home_ = $home_ -replace '\\', '/'
+  & $Gpg --homedir $home_ --batch -q --import $KeyFile 2>$null
+  $status = & $Gpg --homedir $home_ --batch --status-fd 1 --verify $Sig $Data 2>$null
   if ($LASTEXITCODE -ne 0) { return $false }
   $valid = $status | Where-Object { $_ -match '^\[GNUPG:\] VALIDSIG ' } | ForEach-Object { ($_ -split ' ')[-1] }
   return ($valid -contains $Fpr)
@@ -116,7 +138,9 @@ function Get-VarFileArgs { if ($VarFile) { @("-var-file=$((Resolve-Path $VarFile
 $Work = Join-Path ([IO.Path]::GetTempPath()) ("rocky-packer-" + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory $Work | Out-Null
 try {
-  foreach ($t in 'gpg', 'ssh-keygen') { Need $t }
+  Need 'ssh-keygen'
+  $Gpg = Find-Gpg
+  Log "gpg: $Gpg"
   New-Item -ItemType Directory -Force $Out | Out-Null
   $Packer = Get-Packer
   $keyArgs = New-BuildKey
