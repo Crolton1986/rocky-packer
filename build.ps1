@@ -142,6 +142,7 @@ function New-BuildKey {
 
 function Get-VarFileArgs { if ($VarFile) { @("-var-file=$((Resolve-Path $VarFile).Path)") } else { @() } }
 
+$SavedUser = $env:NUTANIX_USERNAME; $SavedPass = $env:NUTANIX_PASSWORD   # restored in finally
 $Work = Join-Path ([IO.Path]::GetTempPath()) ("rocky-packer-" + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory $Work | Out-Null
 try {
@@ -226,6 +227,7 @@ try {
   Log "artifacts in $Out (build-info.txt, build/, verify/, SHA256SUMS)"
 }
 finally {
+  $env:NUTANIX_USERNAME = $SavedUser; $env:NUTANIX_PASSWORD = $SavedPass
   Remove-Item $Work -Recurse -Force -ErrorAction SilentlyContinue
   Remove-Item (Join-Path $Out '.keys') -Recurse -Force -ErrorAction SilentlyContinue
 }
