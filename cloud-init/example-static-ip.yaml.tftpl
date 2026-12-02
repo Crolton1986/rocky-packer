@@ -1,0 +1,28 @@
+#cloud-config
+# Optional add-on: static IPv4 through a NetworkManager keyfile. Merge these keys into
+# example-user-data.yaml.tftpl (append the write_files entry and the runcmd lines).
+# Template variables: ip_cidr (e.g. 192.0.2.10/24), gateway, dns_servers (semicolon list),
+# dns_search. The 192.0.2.0/24 range in these docs is reserved for documentation.
+write_files:
+  - path: /etc/NetworkManager/system-connections/static-ipv4.nmconnection
+    owner: root:root
+    permissions: "0600"
+    content: |
+      [connection]
+      id=static-ipv4
+      type=ethernet
+      autoconnect=true
+      autoconnect-priority=100
+
+      [ipv4]
+      method=manual
+      address1=${ip_cidr},${gateway}
+      dns=${dns_servers}
+      dns-search=${dns_search}
+
+      [ipv6]
+      method=disabled
+
+runcmd:
+  - [nmcli, connection, reload]
+  - [nmcli, connection, up, static-ipv4]

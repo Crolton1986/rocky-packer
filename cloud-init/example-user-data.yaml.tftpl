@@ -1,0 +1,49 @@
+#cloud-config
+# Example user-data for VMs deployed from the image. Template variables (Terraform or
+# Packer templatefile syntax): hostname, admin_user, ssh_authorized_key.
+# Nutanix metadata carries no hostname, so it must be set here.
+hostname: ${hostname}
+create_hostname_file: true
+prefer_fqdn_over_hostname: false
+timezone: UTC
+
+users:
+  - name: ${admin_user}
+    groups: [wheel]
+    lock_passwd: true
+    sudo: "ALL=(ALL) NOPASSWD:ALL"
+    shell: /bin/bash
+    ssh_authorized_keys:
+      - ${ssh_authorized_key}
+ssh_pwauth: false
+disable_root: true
+
+write_files:
+  - path: /usr/local/sbin/firstboot.sh
+    owner: root:root
+    permissions: "0700"
+    content: |
+      #!/bin/bash
+      # Fails loudly: every error is logged to the journal and console and recorded in
+      # /var/lib/firstboot/status. cloud-init then reports the runcmd failure too.
+      set -Eeuo pipefail
+      STATUS_DIR=/var/lib/firstboot
+      mkdir -p "$STATUS_DIR"
+      log() { logger -t firstboot -s -- "$*" 2>>/dev/console || true; }
+      fail() {
+        local rc=$? line=$1 cmd=$2
+        echo "failed rc=$rc line=$line cmd=$cmd at $(date -u +%FT%TZ)" > "$STATUS_DIR/status"
+        log "FAILED rc=$rc line=$line: $cmd"
+        exit "$rc"
+      }
+      trap 'fail "$LINENO" "$BASH_COMMAND"' ERR
+      echo "running since $(date -u +%FT%TZ)" > "$STATUS_DIR/status"
+
+      log "hostname is $(hostname)"
+      # Site-specific first-boot steps go here. Keep them idempotent.
+
+      echo "ok $(date -u +%FT%TZ)" > "$STATUS_DIR/status"
+      log "completed"
+
+runcmd:
+  - [/usr/local/sbin/firstboot.sh]

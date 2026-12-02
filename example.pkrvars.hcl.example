@@ -1,0 +1,15 @@
+# Copy to site.pkrvars.hcl (gitignored) and fill in. Credentials never go here:
+# export NUTANIX_ENDPOINT, NUTANIX_USERNAME and NUTANIX_PASSWORD instead.
+
+cluster_name = "cluster-01"
+subnet_name  = "build-subnet"
+
+# Optional
+# cis_level        = 2
+# ntp_servers      = ["ntp1.example.internal", "ntp2.example.internal"]
+# repo_mirror_url  = "https://mirror.example.internal/rocky"
+# disk_size_gb     = 40
+# boot_type        = "uefi"
+# force_deregister = false
+# enable_hooks     = false
+# nutanix_insecure = false

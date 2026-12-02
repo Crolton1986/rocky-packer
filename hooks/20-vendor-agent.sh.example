@@ -1,0 +1,11 @@
+#!/bin/bash
+# Example: install a vendor agent from an RPM with a pinned checksum, then leave it
+# disabled so each clone registers itself on first boot (from user-data), not at build time.
+set -Eeuo pipefail
+url="https://downloads.example.invalid/agent/agent-latest.x86_64.rpm"
+sha256="0000000000000000000000000000000000000000000000000000000000000000"
+tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+curl -fsSL -o "$tmp/agent.rpm" "$url"
+echo "$sha256  $tmp/agent.rpm" | sha256sum -c --quiet -
+dnf -y install "$tmp/agent.rpm"
+systemctl disable example-agent.service

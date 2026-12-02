@@ -1,0 +1,6 @@
+#!/bin/bash
+# Example: trust a site CA certificate. Copy to 10-site-ca.sh and put the PEM next to it.
+set -Eeuo pipefail
+here=$(dirname "$0")
+install -m 0644 "$here/site-ca.pem" /etc/pki/ca-trust/source/anchors/site-ca.pem
+update-ca-trust

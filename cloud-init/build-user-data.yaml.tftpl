@@ -1,0 +1,13 @@
+#cloud-config
+# Build-time only. The packer user and its key are deleted by image-finalize before the
+# image is captured, and cloud-init state is cleaned so clones run cloud-init fresh.
+users:
+  - name: packer
+    gecos: Temporary image build user
+    lock_passwd: true
+    sudo: "ALL=(ALL) NOPASSWD:ALL"
+    shell: /bin/bash
+    ssh_authorized_keys:
+      - ${ssh_public_key}
+ssh_pwauth: false
+disable_root: true

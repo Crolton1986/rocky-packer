@@ -1,0 +1,107 @@
+# Base image. build.sh / build.ps1 resolve the newest GenericCloud-LVM image, verify its
+# signed CHECKSUM and pass these three values in. Set them yourself only for a mirror.
+variable "base_image_url" {
+  type        = string
+  description = "URL Prism Central downloads the base qcow2 from."
+}
+
+variable "base_image_sha256" {
+  type        = string
+  description = "SHA256 of the base qcow2, taken from the GPG-verified CHECKSUM file."
+  validation {
+    condition     = can(regex("^[0-9a-f]{64}$", var.base_image_sha256))
+    error_message = "The base_image_sha256 value must be 64 lowercase hex characters."
+  }
+}
+
+variable "rocky_minor" {
+  type        = string
+  description = "Minor release of the base image, e.g. 10.3. Used in the image name and checked after dnf upgrade."
+  validation {
+    condition     = can(regex("^10\\.[0-9]+$", var.rocky_minor))
+    error_message = "The rocky_minor value must look like 10.N."
+  }
+}
+
+variable "image_name_prefix" {
+  type    = string
+  default = "rocky"
+}
+
+variable "image_date" {
+  type        = string
+  default     = ""
+  description = "YYYYMMDD used in the image name. Empty means today (UTC)."
+}
+
+variable "force_deregister" {
+  type        = bool
+  default     = false
+  description = "Replace an existing image with the same name instead of failing."
+}
+
+variable "cis_level" {
+  type        = number
+  default     = 1
+  description = "CIS Server level: 1 (default) or 2."
+  validation {
+    condition     = contains([1, 2], var.cis_level)
+    error_message = "The cis_level value must be 1 or 2."
+  }
+}
+
+variable "repo_mirror_url" {
+  type        = string
+  default     = ""
+  description = "Optional internal mirror equivalent to https://dl.rockylinux.org/pub/rocky. Empty keeps the public mirrorlist."
+}
+
+variable "ntp_servers" {
+  type        = list(string)
+  default     = []
+  description = "NTP servers baked into chrony. Empty keeps the distro pool."
+}
+
+variable "cpu" {
+  type    = number
+  default = 2
+}
+
+variable "memory_mb" {
+  type    = number
+  default = 4096
+}
+
+variable "disk_size_gb" {
+  type        = number
+  default     = 40
+  description = "Disk size of the image. Must fit the root LV (about 10 GiB) plus every LV in lv_layout."
+}
+
+variable "boot_type" {
+  type        = string
+  default     = "uefi"
+  description = "legacy, uefi or secure_boot. The GenericCloud image boots all three."
+}
+
+variable "lv_layout" {
+  type = list(object({
+    mount   = string
+    size_gb = number
+    options = string
+  }))
+  description = "Separate filesystems created from free space in the root VG. Order matters: parents first."
+  default = [
+    { mount = "/home", size_gb = 2, options = "nodev,nosuid" },
+    { mount = "/var", size_gb = 10, options = "nodev,nosuid" },
+    { mount = "/var/tmp", size_gb = 3, options = "nodev,nosuid,noexec" },
+    { mount = "/var/log", size_gb = 4, options = "nodev,nosuid,noexec" },
+    { mount = "/var/log/audit", size_gb = 2, options = "nodev,nosuid,noexec" },
+  ]
+}
+
+variable "enable_hooks" {
+  type        = bool
+  default     = false
+  description = "Run hooks/*.sh (vendor agents and similar) before hardening."
+}
