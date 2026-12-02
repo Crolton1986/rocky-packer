@@ -5,7 +5,8 @@
 #   ./build.sh --lint      # fmt, validate and shellcheck only; no Nutanix access needed
 #
 # Needs: bash, curl, gpg, ssh-keygen, unzip, sha256sum. Credentials come from the
-# environment: NUTANIX_ENDPOINT, NUTANIX_USERNAME, NUTANIX_PASSWORD.
+# environment: NUTANIX_ENDPOINT plus either NUTANIX_API_KEY (service account) or
+# NUTANIX_USERNAME and NUTANIX_PASSWORD.
 set -Eeuo pipefail
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -31,6 +32,13 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 for t in curl gpg ssh-keygen unzip sha256sum; do need "$t"; done
+
+# Service accounts authenticate with an API key. The Nutanix plugin takes it as the
+# password with the fixed username X-ntnx-api-key.
+if [[ -n ${NUTANIX_API_KEY:-} ]]; then
+  [[ -z ${NUTANIX_PASSWORD:-} ]] || die "set NUTANIX_API_KEY or NUTANIX_PASSWORD, not both"
+  export NUTANIX_USERNAME=X-ntnx-api-key NUTANIX_PASSWORD=$NUTANIX_API_KEY
+fi
 
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK" "$OUT/.keys"' EXIT

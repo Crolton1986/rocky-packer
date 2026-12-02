@@ -2,8 +2,9 @@
 // gpg, ssh-keygen, unzip and network access to Prism Central and the internet.
 //
 // Jenkins credentials (IDs are examples, rename to suit):
-//   nutanix-pc        Username with password  -> NUTANIX_USERNAME / NUTANIX_PASSWORD
+//   nutanix-api-key   Secret text             -> NUTANIX_API_KEY (Prism Central service account)
 //   nutanix-endpoint  Secret text             -> NUTANIX_ENDPOINT
+// To use a normal user instead of a service account, see the comment in the build stage.
 //   rocky-pkrvars     Secret file             -> your site.pkrvars.hcl (cluster, subnet, ...)
 pipeline {
   agent { label 'packer-linux' }
@@ -24,7 +25,10 @@ pipeline {
     }
     stage('Build and verify') {
       environment {
-        NUTANIX = credentials('nutanix-pc')          // sets NUTANIX_USR and NUTANIX_PSW
+        NUTANIX_API_KEY  = credentials('nutanix-api-key')
+        // User + password instead: replace the line above with
+        //   NUTANIX = credentials('nutanix-pc')   (Username with password; sets NUTANIX_USR/_PSW)
+        // and uncomment the export in the sh step below.
         NUTANIX_ENDPOINT = credentials('nutanix-endpoint')
         PKR_VAR_cis_level = "${params.CIS_LEVEL}"
       }
@@ -32,7 +36,7 @@ pipeline {
         withCredentials([file(credentialsId: 'rocky-pkrvars', variable: 'PKRVARS')]) {
           sh '''
             set -eu
-            export NUTANIX_USERNAME="$NUTANIX_USR" NUTANIX_PASSWORD="$NUTANIX_PSW"
+            # export NUTANIX_USERNAME="$NUTANIX_USR" NUTANIX_PASSWORD="$NUTANIX_PSW"
             args="-var-file $PKRVARS"
             [ "$SKIP_VERIFY" = true ] && args="$args --skip-verify"
             ./build.sh $args

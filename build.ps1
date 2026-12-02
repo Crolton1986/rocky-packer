@@ -9,7 +9,8 @@
 
   Needs PowerShell 7.3+, Git for Windows (its bundled gpg.exe checks signatures) and
   ssh-keygen.exe (Windows OpenSSH client).
-  Credentials come from the environment: NUTANIX_ENDPOINT, NUTANIX_USERNAME, NUTANIX_PASSWORD.
+  Credentials come from the environment: NUTANIX_ENDPOINT plus either NUTANIX_API_KEY
+  (service account) or NUTANIX_USERNAME and NUTANIX_PASSWORD.
 
 .EXAMPLE
   ./build.ps1 -VarFile .\site.pkrvars.hcl
@@ -142,6 +143,13 @@ $Work = Join-Path ([IO.Path]::GetTempPath()) ("rocky-packer-" + [guid]::NewGuid(
 New-Item -ItemType Directory $Work | Out-Null
 try {
   Need 'ssh-keygen'
+  # Service accounts authenticate with an API key. The Nutanix plugin takes it as the
+  # password with the fixed username X-ntnx-api-key.
+  if ($env:NUTANIX_API_KEY) {
+    if ($env:NUTANIX_PASSWORD) { Die 'set NUTANIX_API_KEY or NUTANIX_PASSWORD, not both' }
+    $env:NUTANIX_USERNAME = 'X-ntnx-api-key'
+    $env:NUTANIX_PASSWORD = $env:NUTANIX_API_KEY
+  }
   $Gpg = Find-Gpg
   Log "gpg: $Gpg"
   New-Item -ItemType Directory -Force $Out | Out-Null

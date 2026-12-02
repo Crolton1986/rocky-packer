@@ -9,14 +9,14 @@ variable "nutanix_username" {
   type        = string
   default     = env("NUTANIX_USERNAME")
   sensitive   = true
-  description = "Prism Central user, or X-ntnx-api-key for a service account (env NUTANIX_USERNAME)."
+  description = "Prism Central user, or X-ntnx-api-key for a service account. The wrappers set this from NUTANIX_API_KEY (env NUTANIX_USERNAME)."
 }
 
 variable "nutanix_password" {
   type        = string
   default     = env("NUTANIX_PASSWORD")
   sensitive   = true
-  description = "Prism Central password or API key (env NUTANIX_PASSWORD)."
+  description = "Prism Central password, or the service account API key (env NUTANIX_PASSWORD)."
 }
 
 variable "nutanix_port" {

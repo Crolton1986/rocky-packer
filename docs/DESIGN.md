@@ -93,9 +93,11 @@ usable password and no authorized keys. The verify step checks both.
 
 ## Credentials
 
-Prism credentials are read only from `NUTANIX_ENDPOINT`, `NUTANIX_USERNAME` and
-`NUTANIX_PASSWORD` (Packer variables default to `env(...)` and are marked sensitive).
-Jenkins maps them from its credential store. `.gitignore` excludes var files, keys and
+Prism credentials are read only from the environment: `NUTANIX_ENDPOINT` plus either
+`NUTANIX_API_KEY` for a service account or `NUTANIX_USERNAME` and `NUTANIX_PASSWORD`.
+The wrappers turn an API key into the username `X-ntnx-api-key` with the key as password,
+the form the Nutanix plugin expects. Packer variables default to `env(...)` and are marked
+sensitive. Jenkins maps them from its credential store, with the API key as the default. `.gitignore` excludes var files, keys and
 `output/`.
 
 ## Why two separate Packer templates

@@ -77,7 +77,23 @@ under [Variables](#variables). `site.pkrvars.hcl` is gitignored, so it never get
 ### 3. Set your Prism Central credentials
 
 Credentials go in environment variables for the current terminal session only, never in a
-file.
+file. Use one of the two options.
+
+**Service account with an API key** (recommended for automation). Create the service
+account and its API key in Prism Central (Admin Center, IAM, Service Accounts), give it a
+role that can create VMs and images on the cluster, then:
+
+```bash
+export NUTANIX_ENDPOINT=prism-central.example.internal
+read -rsp 'API key: ' NUTANIX_API_KEY && export NUTANIX_API_KEY
+```
+
+```powershell
+$env:NUTANIX_ENDPOINT = 'prism-central.example.internal'
+$env:NUTANIX_API_KEY  = Read-Host 'API key' -MaskInput
+```
+
+**User name and password:**
 
 ```bash
 export NUTANIX_ENDPOINT=prism-central.example.internal NUTANIX_USERNAME=svc-packer
@@ -89,6 +105,8 @@ $env:NUTANIX_ENDPOINT = 'prism-central.example.internal'
 $env:NUTANIX_USERNAME = 'svc-packer'
 $env:NUTANIX_PASSWORD = Read-Host 'Prism password' -MaskInput
 ```
+
+Set one or the other. The scripts stop if both `NUTANIX_API_KEY` and `NUTANIX_PASSWORD` are set.
 
 If Prism Central uses a self-signed certificate, add `nutanix_insecure = true` to your
 settings file while testing, or better, trust its CA on your machine.
@@ -148,9 +166,10 @@ output/
 
 ## Variables
 
-Credentials: `NUTANIX_ENDPOINT`, `NUTANIX_USERNAME`, `NUTANIX_PASSWORD` environment variables.
-For a Prism Central service account, set the username to `X-ntnx-api-key` and the password
-to the API key.
+Credentials: `NUTANIX_ENDPOINT` plus either `NUTANIX_API_KEY` (service account) or
+`NUTANIX_USERNAME` and `NUTANIX_PASSWORD`. With an API key the wrappers pass the fixed
+username `X-ntnx-api-key` and the key as the password, which is how the Nutanix plugin
+(v1.1.4 and later) authenticates service accounts. If you call Packer directly, do the same.
 
 | Variable | Default | Purpose |
 |---|---|---|
