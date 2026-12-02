@@ -5,16 +5,26 @@ nutanix_endpoint = "prism-central.example.internal" # Prism Central FQDN or IP, 
 cluster_name     = "cluster-01"
 subnet_name      = "build-subnet"
 
-# Optional
-# Image name. Placeholders: {minor} {level} {date} {time} (UTC). A fixed name such as "rocky10-cis-latest"
-# needs force_deregister = true, or the next build stops because the name already exists.
+# Optional. Each line below shows the default; uncomment and change only what you need.
+
+# Image name. Placeholders: {minor} {level} {date} {time} (UTC), e.g. rocky-10.3-cis-l1-20261202-1448.
+# A fixed name such as "rocky10-cis-latest" needs force_deregister = true, or the next build
+# stops because the name already exists.
 # image_name       = "rocky-{minor}-cis-l{level}-{date}-{time}"
-# cis_level        = 2
-# ntp_servers      = ["ntp1.example.internal", "ntp2.example.internal"]
-# repo_mirror_url  = "https://mirror.example.internal/rocky"
-# disk_size_gb     = 40
-# boot_type        = "uefi"
-# force_deregister = false
-# enable_hooks     = false
+# force_deregister = false     # true replaces an existing image with the same name
+
+# cis_level        = 1         # 2 for CIS Level 2 Server
+# ntp_servers      = []        # [] keeps the Rocky pool; e.g. ["ntp1.example.internal"]
+# repo_mirror_url  = ""        # "" keeps the public mirrorlist; e.g. "https://mirror.example.internal/rocky"
+# enable_hooks     = false     # true runs hooks/*.sh before hardening
+
+# Build VM and image size
+# cpu              = 2
+# memory_mb        = 4096
+# disk_size_gb     = 40        # must fit the ~10 GiB root LV plus lv_layout (21 GiB by default)
+# boot_type        = "uefi"    # "legacy", "uefi" or "secure_boot"
+# lv_layout: separate /home, /var, /var/tmp, /var/log, /var/log/audit; see packer/build/variables.pkr.hcl
+
+# Prism Central connection
 # nutanix_port     = 9440
-# nutanix_insecure = false
+# nutanix_insecure = false     # true skips TLS verification; only for a self-signed lab cert
