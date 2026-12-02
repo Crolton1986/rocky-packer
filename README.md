@@ -21,6 +21,10 @@ Images are named `rocky-10.<minor>-cis-YYYYMMDD`, for example `rocky-10.3-cis-20
 
 ## Quickstart
 
+These steps run a build from your own machine. To run it from Jenkins (including the
+monthly rebuild), read [Before you start](#before-you-start) and then jump to
+[Running from Jenkins](#running-from-jenkins).
+
 ### Before you start
 
 Prism Central side:
@@ -201,6 +205,74 @@ output/
   verify/clone_b/...
   SHA256SUMS
 ```
+
+## Running from Jenkins
+
+The [`Jenkinsfile`](Jenkinsfile) runs the same `build.sh` on a schedule (once a month) or on
+demand. The steps below are done once, in the Jenkins web UI.
+
+### 1. Agent
+
+You need a **Linux** agent (the pipeline uses `sh`; Windows agents are not supported by this
+Jenkinsfile). Give it the label `packer-linux`, or change the label at the top of the
+Jenkinsfile. The agent needs:
+
+- `git`, `bash`, `curl`, `gpg`, `ssh-keygen`, `unzip`, `sha256sum`. On Rocky or RHEL:
+  `dnf install -y git curl gnupg2 openssh-clients unzip`
+- HTTPS to Prism Central (port 9440), `releases.hashicorp.com`, `checkpoint-api.hashicorp.com`,
+  `api.github.com` and `github.com` (Packer plugin download), and `dl.rockylinux.org` (or your mirror)
+- SSH (port 22) to the build subnet, because Packer connects from the agent to the build VM
+
+Jenkins plugins used: Pipeline, Git, Credentials Binding, Timestamper and Workspace Cleanup.
+Most installs have them already (Manage Jenkins, Plugins, Installed).
+
+### 2. Credentials
+
+Manage Jenkins, Credentials, pick a store and domain (for example System, Global), then
+Add Credentials three times. The IDs must match exactly, or edit them in the Jenkinsfile.
+
+| Kind | ID | What to enter |
+|---|---|---|
+| Secret text | `nutanix-api-key` | The service account's API key in the Secret field |
+| Secret text | `nutanix-endpoint` | Your Prism Central address, e.g. `prism-central.example.internal` |
+| Secret file | `rocky-pkrvars` | Upload your filled-in `site.pkrvars.hcl` (from quickstart step 2) |
+
+Using a user name and password instead of an API key: add a **Username with password**
+credential with ID `nutanix-pc`, then in the Jenkinsfile replace the
+`NUTANIX_API_KEY = credentials('nutanix-api-key')` line with
+`NUTANIX = credentials('nutanix-pc')` and uncomment the `export NUTANIX_USERNAME=...` line.
+Both spots are marked with comments.
+
+Jenkins masks these values in the build log. They never go into the repo.
+
+### 3. Pipeline job
+
+1. New Item, enter a name (for example `rocky10-cis-image`), choose **Pipeline**, OK.
+2. Under Pipeline, set Definition to **Pipeline script from SCM**, SCM **Git**.
+3. Repository URL: the clone URL of this repo (or your fork). Add a credential only if the
+   repo is private.
+4. Branch Specifier: the branch you want to build, for example `*/main`.
+5. Script Path: `Jenkinsfile`. Save.
+
+### 4. First run
+
+Click **Build Now** once. The first run only loads the Jenkinsfile, so Jenkins learns the
+`CIS_LEVEL` and `SKIP_VERIFY` parameters and the monthly schedule. Every later run shows
+**Build with Parameters**:
+
+- `CIS_LEVEL`: 1 or 2 (overrides `cis_level` in your var file)
+- `SKIP_VERIFY`: build without the two test VMs
+
+The pipeline runs `build.sh --lint`, then the build and verify. Open the run's Console Output
+to follow it. When it finishes, the run page lists the files from `output/` under Build
+Artifacts (manifest, package list, OpenSCAP reports, verify results, SHA256SUMS). A run is
+green only if the image was built and both test VMs passed.
+
+### 5. Schedule
+
+The Jenkinsfile sets `cron('H H 1 * *')`: once on the 1st of every month, at a time Jenkins
+picks to spread load. Change that line to adjust it. Each run produces a new image named
+with that day's date; old images stay in Prism until you delete them.
 
 ## Variables
 

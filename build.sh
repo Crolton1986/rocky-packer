@@ -2,6 +2,7 @@
 # Build, publish and verify the Rocky Linux 10 CIS image on Nutanix AHV.
 #
 #   ./build.sh [-var-file FILE] [--skip-verify] [--verify-only IMAGE_NAME]
+#   CIS_LEVEL=2 ./build.sh ...   # overrides cis_level from the var file
 #   ./build.sh --lint      # fmt, validate and shellcheck only; no Nutanix access needed
 #
 # Needs: bash, curl, gpg, ssh-keygen, unzip, sha256sum. Credentials come from the
@@ -99,6 +100,13 @@ resolve_base() {
   log "base $name (sha256 $sum, signature OK)"
 }
 
+# CIS_LEVEL in the environment (set by the Jenkins parameter) beats the var file.
+LEVEL_ARGS=()
+if [[ -n ${CIS_LEVEL:-} ]]; then
+  [[ $CIS_LEVEL == 1 || $CIS_LEVEL == 2 ]] || die "CIS_LEVEL must be 1 or 2"
+  LEVEL_ARGS=(-var "cis_level=$CIS_LEVEL")
+fi
+
 make_key() {
   mkdir -p "$OUT/.keys"
   rm -f "$OUT/.keys/build_ed25519"*
@@ -110,7 +118,7 @@ make_key() {
 run_build() {
   local date; date=$(date -u +%Y%m%d)
   "$PACKER" init -upgrade "$ROOT/packer/build"
-  "$PACKER" build -timestamp-ui ${var_file:+-var-file="$var_file"} "${KEY_ARGS[@]}" \
+  "$PACKER" build -timestamp-ui ${var_file:+-var-file="$var_file"} "${KEY_ARGS[@]}" ${LEVEL_ARGS[@]+"${LEVEL_ARGS[@]}"} \
     -var "output_dir=$OUT" -var "base_image_url=$BASE_URL" -var "base_image_sha256=$BASE_SHA" \
     -var "rocky_minor=$ROCKY_MINOR" -var "image_date=$date" "$ROOT/packer/build"
   IMAGE_NAME=$(grep -oE '"image_name": *"[^"]+"' "$OUT/packer-manifest.json" | tail -1 | cut -d'"' -f4)
@@ -122,7 +130,7 @@ run_verify() {
   local a b
   rm -rf "$OUT/verify"
   "$PACKER" init -upgrade "$ROOT/packer/verify"
-  "$PACKER" build -timestamp-ui ${var_file:+-var-file="$var_file"} "${KEY_ARGS[@]}" \
+  "$PACKER" build -timestamp-ui ${var_file:+-var-file="$var_file"} "${KEY_ARGS[@]}" ${LEVEL_ARGS[@]+"${LEVEL_ARGS[@]}"} \
     -var "output_dir=$OUT" -var "image_name=$IMAGE_NAME" "$ROOT/packer/verify"
   for c in clone_a clone_b; do
     [[ $(cat "$OUT/verify/$c/result" 2>/dev/null) == PASS ]] \

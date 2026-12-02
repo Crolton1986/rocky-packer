@@ -4,8 +4,9 @@
 // Jenkins credentials (IDs are examples, rename to suit):
 //   nutanix-api-key   Secret text             -> NUTANIX_API_KEY (Prism Central service account)
 //   nutanix-endpoint  Secret text             -> NUTANIX_ENDPOINT
-// To use a normal user instead of a service account, see the comment in the build stage.
 //   rocky-pkrvars     Secret file             -> your site.pkrvars.hcl (cluster, subnet, ...)
+// To use a normal user instead of a service account, see the comment in the build stage.
+// Setup steps: README.md, "Running from Jenkins".
 pipeline {
   agent { label 'packer-linux' }
   triggers { cron('H H 1 * *') }          // once a month, spread by Jenkins hash
@@ -30,7 +31,7 @@ pipeline {
         //   NUTANIX = credentials('nutanix-pc')   (Username with password; sets NUTANIX_USR/_PSW)
         // and uncomment the export in the sh step below.
         NUTANIX_ENDPOINT = credentials('nutanix-endpoint')
-        PKR_VAR_cis_level = "${params.CIS_LEVEL}"
+        CIS_LEVEL = "${params.CIS_LEVEL}"      // build.sh passes it as -var, so it beats the var file
       }
       steps {
         withCredentials([file(credentialsId: 'rocky-pkrvars', variable: 'PKRVARS')]) {
