@@ -1,0 +1,3 @@
+source-path=SCRIPTDIR
+# check functions in verify/checks.sh are called indirectly through check()
+disable=SC2329

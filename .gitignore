@@ -1,0 +1,26 @@
+# Site values and credentials
+*.pkrvars.hcl
+!*.pkrvars.hcl.example
+*.auto.pkrvars.hcl
+.env
+.env.*
+*.pem
+*.key
+id_rsa*
+id_ed25519*
+*_ed25519
+*_ed25519.pub
+credentials*
+.public-denylist
+
+# Site hooks (examples stay tracked)
+hooks/*.sh
+
+# Build output and tools
+output/
+.tools/
+packer_cache/
+crash.log
+*.tfstate
+*.tfstate.*
+.terraform/
