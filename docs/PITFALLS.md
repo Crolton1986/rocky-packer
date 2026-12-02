@@ -1,0 +1,61 @@
+# Pitfalls
+
+## CPU: Rocky Linux 10 needs x86-64-v3
+
+Rocky Linux 10, like RHEL 10, is compiled for the x86-64-v3 microarchitecture level
+(AVX, AVX2, BMI1/2, FMA, MOVBE among others). On older or masked CPUs the kernel or early
+userspace stops with an "illegal instruction" or a CPU-not-supported message.
+
+On AHV this means:
+
+- Hosts need Intel Haswell or AMD Excavator / Zen class CPUs or newer.
+- In mixed clusters, AHV presents the common feature set of all hosts. One old node can
+  hide AVX2 from every VM. Check the cluster's CPU model and any enabled CPU passthrough
+  or masking settings.
+- Quick test from any existing Linux VM on the cluster: `grep -o -w avx2 /proc/cpuinfo | head -1`
+  and `/usr/lib64/ld-linux-x86-64.so.2 --help | grep 'x86-64-v3 (supported'`.
+
+Checked on 2026-12-02: Rocky does not publish an x86-64-v2 build of Rocky 10. The
+`pub/rocky/10/BaseOS/` tree has aarch64, ppc64le, riscv64, s390x and x86_64 only, and the
+release notes state v3 as the baseline. A community v2 rebuild was discussed on the Rocky
+forums but has not shipped. If you must run on v2 hardware, AlmaLinux 10 publishes an
+x86_64_v2 variant, or stay on Rocky 9.
+
+## Nutanix metadata has no hostname
+
+The config drive Nutanix attaches carries an instance-id and UUID, not a hostname.
+Without `hostname:` in user-data the VM keeps whatever DHCP or the image gives it
+(`localhost` in the worst case). Always set it in user-data, as the example does. The
+verify step boots clones with distinct hostnames and fails if they are not applied.
+
+## AHV VM timezone must be UTC
+
+The guest keeps its hardware clock in UTC. AHV's VM hardware clock follows the VM's
+timezone setting, which defaults to the cluster's timezone when created in some Prism
+versions. If that is not UTC, the guest boots with its clock off by the local offset
+until chrony steps it, and logs, certificates and Kerberos misbehave in that window. Set
+the VM timezone to UTC in Prism (Create VM, Timezone) or `hardware_clock_timezone = "UTC"`
+in Terraform.
+
+## Never pin a minor release in repo URLs
+
+Rocky moves every minor release to `dl.rockylinux.org/vault/` once the next one is out.
+Repo URLs with `10.3` in them start returning 404 and dnf fails. Use `$releasever` (which
+is `10`) everywhere. `00-repos.sh` refuses repo files with a hardcoded minor and the verify
+step checks again. With `repo_mirror_url`, mirror the `$releasever` tree, not one minor.
+
+The same applies to the base image: the wrappers always take the newest dated
+GenericCloud image from the directory listing.
+
+## Mirrors and Prism reachability
+
+Prism Central, not your build host, downloads the base qcow2. If Prism has no internet
+access, mirror the Rocky image directory (including `.CHECKSUM` and `.CHECKSUM.asc`) and
+set `ROCKY_IMAGE_DIR_URL`.
+
+## First-boot failures
+
+Anything in user-data `runcmd` that fails shows up in `cloud-init status --long` (exit code
+1) and `/var/log/cloud-init-output.log`. The example first-boot script also writes
+`/var/lib/firstboot/status` and logs to the journal and console, so a failure is visible
+even from the Prism console.
