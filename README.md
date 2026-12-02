@@ -76,29 +76,44 @@ under [Variables](#variables). `site.pkrvars.hcl` is gitignored, so it never get
 
 ### 3. Set your Prism Central credentials
 
-Credentials go in environment variables for the current terminal session only, never in a
-file. Use one of the two options.
+Credentials live in environment variables for the current terminal window only, never in
+a file. Close the window and they are gone; open a new one and you set them again.
 
-**Service account with an API key** (recommended for automation). Create the service
-account and its API key in Prism Central (Admin Center, IAM, Service Accounts), give it a
-role that can create VMs and images on the cluster, then:
+Replace `prism-central.example.internal` with your Prism Central address. The last line of
+each block asks for the secret: run it, paste or type the API key (or password) at the
+prompt and press Enter. Nothing shows on screen while you type. That keeps the secret out
+of your shell history.
 
-```bash
-export NUTANIX_ENDPOINT=prism-central.example.internal
-read -rsp 'API key: ' NUTANIX_API_KEY && export NUTANIX_API_KEY
-```
+Use **one** of the two options.
+
+#### Option A: service account with an API key (recommended)
+
+Create the service account and its API key in Prism Central (Admin Center, IAM, Service
+Accounts) and give it a role that can create and delete VMs and images on the cluster.
+
+Windows (PowerShell 7):
 
 ```powershell
 $env:NUTANIX_ENDPOINT = 'prism-central.example.internal'
 $env:NUTANIX_API_KEY  = Read-Host 'API key' -MaskInput
 ```
 
-**User name and password:**
+```text
+API key: ****************        <- paste the key here, then Enter
+```
+
+Linux / macOS:
 
 ```bash
-export NUTANIX_ENDPOINT=prism-central.example.internal NUTANIX_USERNAME=svc-packer
-read -rsp 'Prism password: ' NUTANIX_PASSWORD && export NUTANIX_PASSWORD
+export NUTANIX_ENDPOINT=prism-central.example.internal
+read -rsp 'API key: ' NUTANIX_API_KEY && export NUTANIX_API_KEY && echo
 ```
+
+#### Option B: user name and password
+
+Replace `svc-packer` with your Prism Central user name.
+
+Windows (PowerShell 7):
 
 ```powershell
 $env:NUTANIX_ENDPOINT = 'prism-central.example.internal'
@@ -106,7 +121,30 @@ $env:NUTANIX_USERNAME = 'svc-packer'
 $env:NUTANIX_PASSWORD = Read-Host 'Prism password' -MaskInput
 ```
 
-Set one or the other. The scripts stop if both `NUTANIX_API_KEY` and `NUTANIX_PASSWORD` are set.
+```text
+Prism password: ********        <- type the password here, then Enter
+```
+
+Linux / macOS:
+
+```bash
+export NUTANIX_ENDPOINT=prism-central.example.internal
+export NUTANIX_USERNAME=svc-packer
+read -rsp 'Prism password: ' NUTANIX_PASSWORD && export NUTANIX_PASSWORD && echo
+```
+
+To check what is set without printing the secret:
+
+```powershell
+Get-ChildItem env:NUTANIX_* | Select-Object Name
+```
+
+```bash
+env | grep -o '^NUTANIX_[A-Z_]*'
+```
+
+If both `NUTANIX_API_KEY` and `NUTANIX_PASSWORD` are set the build stops and tells you;
+clear one with `Remove-Item env:NUTANIX_PASSWORD` or `unset NUTANIX_PASSWORD`.
 
 If Prism Central uses a self-signed certificate, add `nutanix_insecure = true` to your
 settings file while testing, or better, trust its CA on your machine.
