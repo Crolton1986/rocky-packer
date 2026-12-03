@@ -39,6 +39,7 @@ $HashicorpFpr = 'C874011F0AB405110D02105534365D9472D7468F'
 $script:Step = 'starting up'
 $script:Reported = $false
 $script:Failed = $false
+$script:GpgDetail = @()
 function Log([string]$m) { Write-Host "==> $m" }
 function Die([string]$m) { throw "ERROR: $m" }
 function Need([string]$c) { if (-not (Get-Command $c -ErrorAction SilentlyContinue)) { Die "$c is required on PATH" } }
@@ -56,7 +57,7 @@ function Write-Failure([string]$What, [int]$Code, [string[]]$Lines, [string]$Sav
   $o = @('', "ERROR: $What failed (exit $Code)")
   if ($last) { $o += "  last Packer step: $last" }
   if ($errs) { $o += '  error output:'; $o += $errs | ForEach-Object { "    $_" } }
-  if ($text -match 'ACCESS_DENIED|No permission|403|(?i)forbidden') {
+  if ($text -match 'ACCESS_DENIED|No permission') {
     $need = switch -Regex ($last) {
       'Creating Packer Builder virtual machine' { 'needs Create Virtual Machine, plus View on the cluster, subnet and the base image.'; break }
       '(?i)image|upload|download' { 'needs Create/Update Image (and View Image) on Prism Central.'; break }
@@ -67,7 +68,8 @@ function Write-Failure([string]$What, [int]$Code, [string[]]$Lines, [string]$Sav
     $o += "  hint: Prism denied access. `"$(if ($last) { $last } else { $What })`" $need"
     $o += '        Check the user/service account role and that it covers this cluster and project.'
   }
-  if ($text -match '401|(?i)unauthorized|authentication') { $o += '  hint: Prism rejected the credentials. Check NUTANIX_API_KEY, or NUTANIX_USERNAME and NUTANIX_PASSWORD.' }
+  if ($text -match 'api\.github\.com|github\.com/.*plugin') { $o += '  hint: Packer could not download its Nutanix plugin from GitHub. Check proxy/firewall access to github.com and api.github.com (GitHub rate limits or a 403 also show up here). Set GITHUB_TOKEN to raise the rate limit.' }
+  if ($text -match '(?i)\b401\b|unauthorized|authentication failed|invalid credentials') { $o += '  hint: Prism rejected the credentials. Check NUTANIX_API_KEY, or NUTANIX_USERNAME and NUTANIX_PASSWORD.' }
   if ($text -match 'x509|certificate') { $o += '  hint: TLS certificate problem talking to Prism Central. For a self-signed cert set nutanix_insecure = true in the var file.' }
   if ($text -match 'no such host|connection refused|i/o timeout|dial tcp') { $o += '  hint: cannot reach Prism Central. Check nutanix_endpoint/NUTANIX_ENDPOINT, DNS, VPN and port 9440.' }
   if ($text -match 'Timeout waiting for SSH') { $o += '  hint: the VM booted but SSH never answered. Check the subnet has DHCP and this host can route to it.' }
@@ -78,8 +80,7 @@ function Write-Failure([string]$What, [int]$Code, [string[]]$Lines, [string]$Sav
 
 # Run a native command, keep a copy of its output, and explain a non-zero exit code.
 function Invoke-Native([string]$Exe, [string[]]$Arguments, [string]$What) {
-  if (-not $What) { $What = "$(Split-Path $Exe -Leaf) $($Arguments[0])" }
-  Set-Step $What
+  if ($What) { Set-Step $What } else { $What = "$(Split-Path $Exe -Leaf) $($Arguments[0])" }
   $captured = [System.Collections.Generic.List[string]]::new()
   & $Exe @Arguments 2>&1 | ForEach-Object { $line = "$_"; $captured.Add($line); Write-Host $line }
   if ($LASTEXITCODE -ne 0) {
@@ -119,11 +120,19 @@ function Test-GpgSignature([string]$KeyFile, [string]$Fpr, [string]$Sig, [string
   $home_ = Join-Path $Work ("gnupg-" + [guid]::NewGuid().ToString('N'))
   New-Item -ItemType Directory $home_ | Out-Null
   $home_ = $home_ -replace '\\', '/'
-  & $Gpg --homedir $home_ --batch -q --import $KeyFile 2>$null
-  $status = & $Gpg --homedir $home_ --batch --status-fd 1 --verify $Sig $Data 2>$null
-  if ($LASTEXITCODE -ne 0) { return $false }
-  $valid = $status | Where-Object { $_ -match '^\[GNUPG:\] VALIDSIG ' } | ForEach-Object { ($_ -split ' ')[-1] }
-  return ($valid -contains $Fpr)
+  $imp = & $Gpg --homedir $home_ --batch --import $KeyFile 2>&1
+  $impCode = $LASTEXITCODE
+  $status = & $Gpg --homedir $home_ --batch --status-fd 1 --verify $Sig $Data 2>&1
+  $verCode = $LASTEXITCODE
+  $script:GpgDetail = @("gpg import exit $impCode", ($imp | ForEach-Object { "$_" }), "gpg verify exit $verCode", ($status | ForEach-Object { "$_" })) |
+    ForEach-Object { $_ } | Where-Object { $_ }
+  if ($verCode -ne 0) { return $false }
+  $valid = $status | ForEach-Object { "$_" } | Where-Object { $_ -match '^\[GNUPG:\] VALIDSIG ' } | ForEach-Object { ($_ -split ' ')[-1] }
+  if ($valid -notcontains $Fpr) {
+    $script:GpgDetail += "signature is good but not from the expected key $Fpr (got: $($valid -join ', '))"
+    return $false
+  }
+  return $true
 }
 
 function Get-Packer {
@@ -168,10 +177,30 @@ function Resolve-Base {
   if (-not $name) { Die "no GenericCloud-LVM image found at $ImageDirUrl" }
   Set-Step "downloading and verifying the signed CHECKSUM for $name"
   $sumFile = Join-Path $Work 'CHECKSUM'; $ascFile = Join-Path $Work 'CHECKSUM.asc'
-  Invoke-WebRequest "$ImageDirUrl/$name.CHECKSUM" -OutFile $sumFile
-  Invoke-WebRequest "$ImageDirUrl/$name.CHECKSUM.asc" -OutFile $ascFile
-  if (-not (Test-GpgSignature (Join-Path $Root 'keys/RPM-GPG-KEY-Rocky-10') $RockyFpr $ascFile $sumFile)) {
-    Die "CHECKSUM signature for $name did not verify against the Rocky 10 key"
+  $key = Join-Path $Root 'keys/RPM-GPG-KEY-Rocky-10'
+  $ok = $false
+  foreach ($attempt in 1, 2) {
+    Invoke-WebRequest "$ImageDirUrl/$name.CHECKSUM" -OutFile $sumFile
+    Invoke-WebRequest "$ImageDirUrl/$name.CHECKSUM.asc" -OutFile $ascFile
+    $problems = @()
+    foreach ($f in $sumFile, $ascFile) {
+      $len = (Get-Item $f).Length
+      if ($len -eq 0) { $problems += "$(Split-Path $f -Leaf) is empty" }
+      elseif ((Get-Content $f -TotalCount 1) -match '(?i)<html|<!doctype') { $problems += "$(Split-Path $f -Leaf) is an HTML page, not the expected file" }
+    }
+    if (-not (Test-Path $key) -or (Get-Item $key).Length -eq 0) { $problems += "key file missing or empty: $key" }
+    if ($problems) { $script:GpgDetail = $problems }
+    elseif (Test-GpgSignature $key $RockyFpr $ascFile $sumFile) { $ok = $true; break }
+    if ($attempt -eq 1) { Write-Host "    signature check failed, downloading again" -ForegroundColor Yellow }
+  }
+  if (-not $ok) {
+    New-Item -ItemType Directory -Force $Out | Out-Null
+    $dbg = Join-Path $Out 'checksum-failure'
+    New-Item -ItemType Directory -Force $dbg | Out-Null
+    Copy-Item $sumFile, $ascFile -Destination $dbg -Force
+    Set-Content (Join-Path $dbg 'gpg.txt') $script:GpgDetail
+    $script:GpgDetail | ForEach-Object { Write-Host "    $_" -ForegroundColor Red }
+    Die "CHECKSUM signature for $name did not verify against the Rocky 10 key. Source: $ImageDirUrl/$name.CHECKSUM(.asc). Files and gpg output saved in $dbg"
   }
   $line = Get-Content $sumFile | Where-Object { $_ -match "^SHA256 \($([regex]::Escape($name))\) = ([0-9a-f]{64})$" } | Select-Object -First 1
   if (-not $line) { Die "no SHA256 for $name in CHECKSUM" }
@@ -182,7 +211,7 @@ function Resolve-Base {
 }
 
 function New-BuildKey {
-  Set-Step "generating a throwaway SSH build key in $Out\.keys"
+  Set-Step "generating a throwaway SSH build key in $(Join-Path $Out '.keys')"
   $dir = Join-Path $Out '.keys'
   New-Item -ItemType Directory -Force $dir | Out-Null
   $key = Join-Path $dir 'build_ed25519'
@@ -194,6 +223,10 @@ function New-BuildKey {
 
 function Get-VarFileArgs { if ($VarFile) { @("-var-file=$((Resolve-Path $VarFile).Path)") } else { @() } }
 
+# The key-to-password mapping below must not leak into the caller's shell, or the next run
+# sees both variables set. Restore the originals in finally.
+$OrigNutanixUser = $env:NUTANIX_USERNAME
+$OrigNutanixPass = $env:NUTANIX_PASSWORD
 $Work = Join-Path ([IO.Path]::GetTempPath()) ("rocky-packer-" + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory $Work | Out-Null
 try {
@@ -291,6 +324,8 @@ catch {
   $script:Failed = $true
 }
 finally {
+  $env:NUTANIX_USERNAME = $OrigNutanixUser
+  $env:NUTANIX_PASSWORD = $OrigNutanixPass
   Remove-Item $Work -Recurse -Force -ErrorAction SilentlyContinue
   Remove-Item (Join-Path $Out '.keys') -Recurse -Force -ErrorAction SilentlyContinue
 }
