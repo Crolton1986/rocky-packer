@@ -9,7 +9,6 @@ root_src=$(findmnt -no SOURCE /)
 bind=/mnt/image-rootfs
 mkdir -p "$bind"
 mount --bind / "$bind"
-mount --make-rprivate "$bind"   # unmounts below must not propagate to the live mounts
 trap 'umount "$bind" 2>/dev/null || true' EXIT
 
 for spec in ${LV_LAYOUT:?}; do
@@ -19,12 +18,13 @@ for spec in ${LV_LAYOUT:?}; do
   # Only top-level trees hold shadowed data on the root fs.
   [[ $(findmnt -no SOURCE "$(dirname "$mnt")") == "$root_src" ]] || continue
   log "removing shadowed copy of $mnt on the root LV"
-  # Early-boot units (for example rpc_pipefs under /var/lib/nfs) can leave mounts inside the
-  # shadowed tree. find cannot delete a mountpoint, so detach those first, deepest first.
-  while read -r sub; do
-    [[ -n $sub ]] && { log "unmounting $sub from the shadowed tree"; umount -l "$sub"; }
-  done < <(findmnt -rno TARGET | awk -v p="$bind$mnt/" 'index($0, p) == 1' | sort -r)
-  find "$bind$mnt" -mindepth 1 -xdev -delete
+  # An early-boot unit can mount rpc_pipefs on /var/lib/nfs/rpc_pipefs of the root LV before the
+  # new /var LV covers it. That hidden mount is not visible under $bind, and find cannot delete
+  # a mountpoint (EBUSY). Delete what can be deleted, then require that only directories remain.
+  find "$bind$mnt" -mindepth 1 -xdev -delete 2>/dev/null || true
+  left=$(find "$bind$mnt" -mindepth 1 -xdev ! -type d | head -5)
+  [[ -z $left ]] || die "could not remove shadowed files under $mnt: $left"
+  log "$mnt: shadowed files removed ($(find "$bind$mnt" -mindepth 1 -xdev -type d | wc -l) empty mountpoint dirs remain)"
 done
 
 restorecon -R /home /var >/dev/null

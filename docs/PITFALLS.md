@@ -94,6 +94,8 @@ creates anything and prints the minimum. Use 40 (the default) or more.
 
 ## `find: cannot delete ... rpc_pipefs: Device or resource busy` in 21-lvm-cleanup.sh
 
-Cause: an early-boot unit mounted `rpc_pipefs` under `/var/lib/nfs` on the root LV before the new
-`/var` LV was mounted over it. `find -xdev -delete` cannot remove a mountpoint. The script now makes
-its bind view private, unmounts anything inside the shadowed tree, then deletes.
+Cause: an early-boot unit mounts `rpc_pipefs` on `/var/lib/nfs/rpc_pipefs` of the root LV before the
+new `/var` LV is mounted over it. That mount is hidden, so it does not show up under the bind view,
+and `find` cannot delete a mountpoint. Unmounting does not help (the first attempt did not). The
+script now deletes everything it can and fails only if a non-directory file is left behind. A few
+empty directories under the shadowed `/var/lib/nfs` remain, which costs nothing.
