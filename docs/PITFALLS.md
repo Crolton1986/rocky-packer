@@ -71,3 +71,15 @@ Anything in user-data `runcmd` that fails shows up in `cloud-init status --long`
 1) and `/var/log/cloud-init-output.log`. The example first-boot script also writes
 `/var/lib/firstboot/status` and logs to the journal and console, so a failure is visible
 even from the Prism console.
+
+## `: invalid option name` in the first provisioner (CRLF line endings)
+
+Symptom: the builder VM is created and SSH connects, then `00-repos.sh` fails with
+`: invalid option name` and exit status 2.
+
+Cause: a Windows checkout with `core.autocrlf=true` converted the shell scripts to CRLF. Bash reads
+`set -o pipefail\r` and rejects the option. `.gitattributes` now forces LF for everything that runs
+on Linux, and both wrappers stop before building if they find a CR in those files.
+
+Fix on an existing checkout: `git pull`, then
+`git checkout -- scripts hooks scap cloud-init packer` to re-check the files out with LF.

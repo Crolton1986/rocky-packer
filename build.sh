@@ -115,6 +115,16 @@ check_plugin_constraint() {
   done
 }
 
+# Files that run on the builder VM must use LF. A CRLF checkout breaks bash mid-build with
+# ": invalid option name", so stop early and say how to fix it.
+check_line_endings() {
+  local bad
+  bad=$(cd "$ROOT" && grep -rlI $'\r' scripts hooks scap cloud-init packer 2>/dev/null | head -10 || true)
+  [[ -z $bad ]] || die "CRLF line endings in files that run on Linux:
+$bad
+Fix: git pull (needs .gitattributes), then: git checkout -- scripts hooks scap cloud-init packer"
+}
+
 log_plugin_version() {
   log "Nutanix plugin: $("$PACKER" plugins installed 2>/dev/null | grep -i nutanix | xargs -n1 basename 2>/dev/null | paste -sd, - || true)"
 }
@@ -261,6 +271,7 @@ run_lint() {
 mkdir -p "$OUT"
 ensure_packer
 check_plugin_constraint
+check_line_endings
 if [[ $lint == true ]]; then run_lint; exit 0; fi
 make_key
 if [[ -n $verify_only ]]; then

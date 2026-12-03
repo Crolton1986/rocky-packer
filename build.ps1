@@ -60,6 +60,22 @@ function Assert-PluginConstraint {
   }
 }
 
+# These files run on the Linux builder VM. CRLF line endings (a Windows checkout with
+# core.autocrlf=true) make bash fail with ": invalid option name" mid-build, so stop early.
+function Assert-LfLineEndings {
+  $bad = foreach ($d in 'scripts', 'hooks', 'scap', 'cloud-init', 'packer') {
+    $p = Join-Path $Root $d
+    if (Test-Path $p) {
+      Get-ChildItem $p -Recurse -File | Where-Object { $_.Extension -in '.sh', '.hcl', '.cfg', '.yaml', '.yml', '.xml', '.conf', '' -or $_.FullName -match '[\\/](hooks|cloud-init)[\\/]' } |
+        Where-Object { [IO.File]::ReadAllText($_.FullName).Contains("`r") } | ForEach-Object { $_.FullName.Substring($Root.Length + 1) }
+    }
+  }
+  if ($bad) {
+    Die ("CRLF line endings in files that run on Linux (the builder VM would fail with ': invalid option name'):`n  " + (($bad | Select-Object -First 10) -join "`n  ") +
+      "`nFix: git pull (needs .gitattributes), then  git checkout -- scripts hooks scap cloud-init packer  to re-check them out with LF.")
+  }
+}
+
 # Say what failed, the last Packer step reached, the error lines, and the Nutanix
 # permission or setting that usually causes them.
 function Write-Failure([string]$What, [int]$Code, [string[]]$Lines, [string]$SavedTo) {
@@ -262,6 +278,7 @@ try {
   New-Item -ItemType Directory -Force $Out | Out-Null
   $Packer = Get-Packer
   Assert-PluginConstraint
+  Assert-LfLineEndings
   $keyArgs = New-BuildKey
 
   if ($Lint) {
