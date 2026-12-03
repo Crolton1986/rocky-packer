@@ -12,7 +12,9 @@ rpm -qa --qf '%{NAME}\t%{EPOCHNUM}:%{VERSION}-%{RELEASE}\t%{ARCH}\n' | sort > "$
   echo "image_name=${IMAGE_NAME:-}"
   echo "built_utc=$(date -u +%FT%TZ)"
   echo "os=$PRETTY_NAME"
-  echo "kernel=$(rpm -q --last kernel | head -1 | awk '{print $1}')"
+  # The GenericCloud image has kernel-core, not the kernel meta-package. This runs after the
+  # last reboot, so the running kernel is the one the image boots.
+  echo "kernel=$(uname -r)"
   echo "base_image_url=${BASE_IMAGE_URL:-}"
   echo "base_image_sha256=${BASE_IMAGE_SHA256:-}"
   echo "cis_level=${CIS_LEVEL:-}"
