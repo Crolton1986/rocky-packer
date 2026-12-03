@@ -54,7 +54,7 @@ trap 'rm -rf "$WORK" "$OUT/.keys"' EXIT
 explain_failure() {
   local what=$1 rc=$2 file=$3 last errs hint=""
   last=$(grep -E '==> [A-Za-z0-9_.-]+: ' "$file" | grep -Eiv 'unable|error|denied|fail' | tail -1 | sed -E 's/^[^=]*==> //') || true
-  errs=$(grep -Ei 'error|denied|fail|unable|timeout|refused|x509|unauthor|forbidden|not found' "$file" | tail -8) || true
+  errs=$(grep -Ei 'error|denied|fail|unable|timeout|refused|x509|unauthor|forbidden|not found|rate limit' "$file" | tail -8) || true
   {
     printf '\nERROR: %s failed (exit %s)\n' "$what" "$rc"
     [[ -z $last ]] || printf '  last Packer step: %s\n' "$last"
@@ -70,7 +70,7 @@ explain_failure() {
       printf '  hint: Prism denied access. "%s" %s\n' "${last:-$what}" "$hint"
       printf '        Check the user/service account role and that it covers this cluster and project.\n'
     fi
-    grep -qE 'api\.github\.com|github\.com/.*plugin' "$file" && printf '  hint: Packer could not download its Nutanix plugin from GitHub. Check proxy/firewall access to github.com and api.github.com (rate limits or a 403 also show up here). Set GITHUB_TOKEN to raise the rate limit.\n'
+    grep -qE 'api\.github\.com|github\.com/.*plugin' "$file" && printf '  hint: Packer could not download its Nutanix plugin from GitHub. Check proxy/firewall access to github.com and api.github.com (rate limits or a 403 also show up here). If it says "rate limit", wait for the reset it names or set PACKER_GITHUB_API_TOKEN to a GitHub token (no scopes needed).\n'
     grep -qEi '\b401\b|unauthorized|authentication failed|invalid credentials' "$file" && printf '  hint: Prism rejected the credentials. Check NUTANIX_API_KEY, or NUTANIX_USERNAME and NUTANIX_PASSWORD.\n'
     grep -qE 'x509|certificate' "$file" && printf '  hint: TLS certificate problem talking to Prism Central. For a self-signed cert set nutanix_insecure = true in the var file.\n'
     grep -qE 'no such host|connection refused|i/o timeout|dial tcp' "$file" && printf '  hint: cannot reach Prism Central. Check nutanix_endpoint/NUTANIX_ENDPOINT, DNS, VPN and port 9440.\n'

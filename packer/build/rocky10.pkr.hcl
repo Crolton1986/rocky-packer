@@ -23,6 +23,9 @@ locals {
     "BASE_IMAGE_SHA256=${var.base_image_sha256}",
   ]
   sudo_exec = "chmod +x {{ .Path }}; sudo env {{ .Vars }} bash '{{ .Path }}'"
+  # /tmp is noexec after the first reboot, and Packer uploads every script there, so run each
+  # one through bash instead of executing it.
+  user_exec = "{{ .Vars }} bash '{{ .Path }}'"
 }
 
 source "nutanix" "rocky10" {
@@ -76,7 +79,8 @@ build {
   sources = ["source.nutanix.rocky10"]
 
   provisioner "shell" {
-    inline = ["mkdir -p ${local.build_dir}", "cloud-init status --wait >/dev/null || true"]
+    inline          = ["mkdir -p ${local.build_dir}", "cloud-init status --wait >/dev/null || true"]
+    execute_command = local.user_exec
   }
 
   provisioner "file" {
@@ -97,6 +101,7 @@ build {
   # Reboot onto the new kernel and the new /var, /home and friends.
   provisioner "shell" {
     inline            = ["sudo systemctl reboot"]
+    execute_command   = local.user_exec
     expect_disconnect = true
     skip_clean        = true
   }
@@ -116,6 +121,7 @@ build {
   # Some CIS settings (kernel args, mount options, audit) only apply after a reboot.
   provisioner "shell" {
     inline            = ["sudo systemctl reboot"]
+    execute_command   = local.user_exec
     expect_disconnect = true
     skip_clean        = true
   }

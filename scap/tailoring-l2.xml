@@ -9,6 +9,8 @@
     <xccdf:select idref="xccdf_org.ssgproject.content_rule_grub2_password" selected="false"/>
     <xccdf:select idref="xccdf_org.ssgproject.content_rule_ensure_root_password_configured" selected="false"/>
     <xccdf:select idref="xccdf_org.ssgproject.content_rule_sshd_limit_user_access" selected="false"/>
+    <xccdf:select idref="xccdf_org.ssgproject.content_rule_ensure_redhat_gpgkey_installed" selected="false"/>
+    <xccdf:select idref="xccdf_org.ssgproject.content_rule_service_systemd-journal-upload_enabled" selected="false"/>
     <xccdf:select idref="xccdf_org.ssgproject.content_rule_sudo_remove_nopasswd" selected="false"/>
     <xccdf:select idref="xccdf_org.ssgproject.content_rule_kernel_module_overlayfs_disabled" selected="false"/>
   </xccdf:Profile>

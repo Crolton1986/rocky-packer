@@ -83,7 +83,7 @@ function Write-Failure([string]$What, [int]$Code, [string[]]$Lines, [string]$Sav
   $last = $Lines | Where-Object { $_ -match '==> [\w.-]+: ' -and $_ -notmatch '(?i)unable|error|denied|fail' } |
     Select-Object -Last 1
   if ($last) { $last = $last -replace '^.*?==> ', '' }
-  $errs = $Lines | Where-Object { $_ -match '(?i)error|denied|fail|unable|timeout|refused|x509|unauthor|forbidden|not found' } | Select-Object -Last 8
+  $errs = $Lines | Where-Object { $_ -match '(?i)error|denied|fail|unable|timeout|refused|x509|unauthor|forbidden|not found|rate limit' } | Select-Object -Last 8
   $o = @('', "ERROR: $What failed (exit $Code)")
   if ($last) { $o += "  last Packer step: $last" }
   if ($errs) { $o += '  error output:'; $o += $errs | ForEach-Object { "    $_" } }
@@ -98,7 +98,7 @@ function Write-Failure([string]$What, [int]$Code, [string[]]$Lines, [string]$Sav
     $o += "  hint: Prism denied access. `"$(if ($last) { $last } else { $What })`" $need"
     $o += '        Check the user/service account role and that it covers this cluster and project.'
   }
-  if ($text -match 'api\.github\.com|github\.com/.*plugin') { $o += '  hint: Packer could not download its Nutanix plugin from GitHub. Check proxy/firewall access to github.com and api.github.com (GitHub rate limits or a 403 also show up here). Set GITHUB_TOKEN to raise the rate limit.' }
+  if ($text -match 'api\.github\.com|github\.com/.*plugin') { $o += '  hint: Packer could not download its Nutanix plugin from GitHub. Check proxy/firewall access to github.com and api.github.com (GitHub rate limits or a 403 also show up here). If it says "rate limit", wait for the reset it names or set PACKER_GITHUB_API_TOKEN to a GitHub token (no scopes needed).' }
   if ($text -match '(?i)\b401\b|unauthorized|authentication failed|invalid credentials') { $o += '  hint: Prism rejected the credentials. Check NUTANIX_API_KEY, or NUTANIX_USERNAME and NUTANIX_PASSWORD.' }
   if ($text -match 'x509|certificate') { $o += '  hint: TLS certificate problem talking to Prism Central. For a self-signed cert set nutanix_insecure = true in the var file.' }
   if ($text -match 'no such host|connection refused|i/o timeout|dial tcp') { $o += '  hint: cannot reach Prism Central. Check nutanix_endpoint/NUTANIX_ENDPOINT, DNS, VPN and port 9440.' }

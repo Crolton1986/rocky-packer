@@ -62,6 +62,22 @@ passwd -l root >/dev/null
 bad=$(awk -F: '$2 !~ /^[!*]/ {print $1}' /etc/shadow | xargs)
 [[ -z $bad ]] || die "accounts with a usable or empty password: $bad"
 
+# --- files for users created later -------------------------------------------------------
+# cloud-init creates accounts after the build from /etc/skel. CIS wants dotfiles at 0740 or
+# tighter; SSG only fixes users that exist when it runs, so tighten the templates.
+find /etc/skel -maxdepth 1 -type f -exec chmod u-s,g-wxs,o= {} +
+
+# --- journal: never accept logs from other hosts ------------------------------------------
+# CIS checks that systemd-journal-remote.socket is masked, even though the package is not
+# installed. Masking a unit that does not exist is allowed and keeps it off if it arrives later.
+systemctl mask systemd-journal-remote.socket >/dev/null
+
+# --- logging: journald only ------------------------------------------------------------------
+# CIS wants exactly one active logger, and journald cannot be stopped. The rsyslog package stays
+# (CIS still checks its config file permissions) but the service is masked.
+systemctl mask rsyslog.service >/dev/null
+if have_systemd; then systemctl stop rsyslog.service >/dev/null 2>&1 || true; fi
+
 # --- container host prerequisites (rootless Podman) ---------------------------------------
 mkdir -p /etc/sysctl.d
 cat > /etc/sysctl.d/90-image-userns.conf <<'CFG'
