@@ -72,6 +72,12 @@ find /etc/skel -maxdepth 1 -type f -exec chmod u-s,g-wxs,o= {} +
 # installed. Masking a unit that does not exist is allowed and keeps it off if it arrives later.
 systemctl mask systemd-journal-remote.socket >/dev/null
 
+# --- logging: journald only ------------------------------------------------------------------
+# CIS wants exactly one active logger, and journald cannot be stopped. The rsyslog package stays
+# (CIS still checks its config file permissions) but the service is masked.
+systemctl mask rsyslog.service >/dev/null
+if have_systemd; then systemctl stop rsyslog.service >/dev/null 2>&1 || true; fi
+
 # --- container host prerequisites (rootless Podman) ---------------------------------------
 mkdir -p /etc/sysctl.d
 cat > /etc/sysctl.d/90-image-userns.conf <<'CFG'

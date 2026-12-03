@@ -32,6 +32,7 @@ These rules stay enabled. They are listed because they change behavior people no
 | `sysctl_net_ipv6_conf_all_forwarding`, `sysctl_net_ipv4_ip_forward` (L2) | Forwarding is off at boot. Rootless Podman does not need it. Rootful bridge networks need it; netavark turns it on when it creates one, or add a sysctl drop-in in user-data. |
 | `mount_option_tmp_noexec`, `mount_option_var_tmp_noexec`, `mount_option_dev_shm_noexec` | Scripts cannot be executed directly from these paths. Run them with `bash script.sh` or put them elsewhere. Rootless container storage lives in the user's home and is not affected. |
 | `aide_build_database` | The AIDE baseline is built during the image build, so the first check on a clone reports the per-instance files (host keys, machine-id). Run `aide --init` from first-boot user-data if you want a per-VM baseline. |
+| `ensure_journald_and_rsyslog_not_active_together` | Logging is journald only. rsyslog is installed but masked, so `/var/log/messages` and `/var/log/secure` are not written. Use `journalctl`, or unmask rsyslog in user-data if a tool needs those files. |
 | `accounts_tmout` | Interactive shells time out when idle. |
 | `auditd_data_disk_full_action` and friends (L2) | auditd can halt or single-user the system when `/var/log/audit` fills up. Size the LV accordingly (`lv_layout`). |
 | `kernel_module_usb-storage_disabled`, `kernel_module_squashfs_disabled` (L2) and other module blocks | Those filesystems and devices cannot be used without an override in `/etc/modprobe.d`. |
