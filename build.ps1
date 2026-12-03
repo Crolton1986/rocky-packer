@@ -115,19 +115,20 @@ function Find-Gpg {
 }
 
 function Test-GpgSignature([string]$KeyFile, [string]$Fpr, [string]$Sig, [string]$Data) {
-  # Git's gpg is an MSYS build; forward slashes keep its path handling simple.
-  $KeyFile, $Sig, $Data = @($KeyFile, $Sig, $Data) -replace '\\', '/'
+  # Git's gpg is an MSYS build and treats 'C:/x' as a relative path, so hand it /c/x.
+  $msys = { param($p) if ($IsWindows) { $p -replace '^([A-Za-z]):', { '/' + $_.Groups[1].Value.ToLower() } -replace '\\', '/' } else { $p } }
   $home_ = Join-Path $Work ("gnupg-" + [guid]::NewGuid().ToString('N'))
   New-Item -ItemType Directory $home_ | Out-Null
-  $home_ = $home_ -replace '\\', '/'
-  $imp = & $Gpg --homedir $home_ --batch --import $KeyFile 2>&1
+  $KeyFile, $Sig, $Data, $home_ = @($KeyFile, $Sig, $Data, $home_) | ForEach-Object { & $msys $_ }
+  # Public keys only: skip gpg-agent (it often can't start under Git's MSYS gpg) and judge by the verify result.
+  $imp = & $Gpg --homedir $home_ --batch --no-autostart --import $KeyFile 2>&1
   $impCode = $LASTEXITCODE
-  $status = & $Gpg --homedir $home_ --batch --status-fd 1 --verify $Sig $Data 2>&1
+  $status = & $Gpg --homedir $home_ --batch --no-autostart --status-fd 1 --verify $Sig $Data 2>&1
   $verCode = $LASTEXITCODE
   $script:GpgDetail = @("gpg import exit $impCode", ($imp | ForEach-Object { "$_" }), "gpg verify exit $verCode", ($status | ForEach-Object { "$_" })) |
     ForEach-Object { $_ } | Where-Object { $_ }
   if ($verCode -ne 0) { return $false }
-  $valid = $status | ForEach-Object { "$_" } | Where-Object { $_ -match '^\[GNUPG:\] VALIDSIG ' } | ForEach-Object { ($_ -split ' ')[-1] }
+  $valid = $status | ForEach-Object { "$_".Trim() } | Where-Object { $_ -match '^\[GNUPG:\] VALIDSIG ' } | ForEach-Object { ($_ -split ' ')[-1] }
   if ($valid -notcontains $Fpr) {
     $script:GpgDetail += "signature is good but not from the expected key $Fpr (got: $($valid -join ', '))"
     return $false
@@ -224,9 +225,8 @@ function New-BuildKey {
 function Get-VarFileArgs { if ($VarFile) { @("-var-file=$((Resolve-Path $VarFile).Path)") } else { @() } }
 
 # The key-to-password mapping below must not leak into the caller's shell, or the next run
-# sees both variables set. Restore the originals in finally.
-$OrigNutanixUser = $env:NUTANIX_USERNAME
-$OrigNutanixPass = $env:NUTANIX_PASSWORD
+# sees both variables set. Restored in finally.
+$SavedUser = $env:NUTANIX_USERNAME; $SavedPass = $env:NUTANIX_PASSWORD
 $Work = Join-Path ([IO.Path]::GetTempPath()) ("rocky-packer-" + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory $Work | Out-Null
 try {
@@ -324,8 +324,7 @@ catch {
   $script:Failed = $true
 }
 finally {
-  $env:NUTANIX_USERNAME = $OrigNutanixUser
-  $env:NUTANIX_PASSWORD = $OrigNutanixPass
+  $env:NUTANIX_USERNAME = $SavedUser; $env:NUTANIX_PASSWORD = $SavedPass
   Remove-Item $Work -Recurse -Force -ErrorAction SilentlyContinue
   Remove-Item (Join-Path $Out '.keys') -Recurse -Force -ErrorAction SilentlyContinue
 }
