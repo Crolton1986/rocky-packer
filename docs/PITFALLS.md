@@ -91,3 +91,9 @@ Symptom: `20-lvm-layout.sh` fails at `lvcreate` with `Volume group "rocky" has i
 Cause: `disk_size_gb` is too small. The default `lv_layout` needs 21 GiB on top of the root LV
 (about 10 GiB), so `disk_size_gb = 30` falls 1 GiB short. The script now checks this before it
 creates anything and prints the minimum. Use 40 (the default) or more.
+
+## `find: cannot delete ... rpc_pipefs: Device or resource busy` in 21-lvm-cleanup.sh
+
+Cause: an early-boot unit mounted `rpc_pipefs` under `/var/lib/nfs` on the root LV before the new
+`/var` LV was mounted over it. `find -xdev -delete` cannot remove a mountpoint. The script now makes
+its bind view private, unmounts anything inside the shadowed tree, then deletes.
