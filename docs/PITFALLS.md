@@ -123,3 +123,10 @@ change that. The results landed in `output/verify/clone_a/verify/` and the build
 `output/build/image-build/`, where nothing looked. The remote directories are now named after
 the local folders (`/var/tmp/build`, `/home/verify/clone_a`) and downloaded into their parent.
 The wrappers also clear `output/build` before a build and say when a result file is missing.
+
+## `bash: line 1: /tmp/script_NNN.sh: Permission denied` (exit 126)
+
+Cause: `/tmp` is mounted `noexec` (CIS) from the first reboot on, and Packer's shell
+provisioner uploads its script to `/tmp` and, by default, executes it directly. Every shell
+provisioner in the build template must set `execute_command` so the script runs through
+`bash` (`local.sudo_exec` or `local.user_exec`).
