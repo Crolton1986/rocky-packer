@@ -83,3 +83,11 @@ on Linux, and both wrappers stop before building if they find a CR in those file
 
 Fix on an existing checkout: `git pull`, then
 `git checkout -- scripts hooks scap cloud-init packer` to re-check the files out with LF.
+
+## `insufficient free space` creating logical volumes
+
+Symptom: `20-lvm-layout.sh` fails at `lvcreate` with `Volume group "rocky" has insufficient free space`.
+
+Cause: `disk_size_gb` is too small. The default `lv_layout` needs 21 GiB on top of the root LV
+(about 10 GiB), so `disk_size_gb = 30` falls 1 GiB short. The script now checks this before it
+creates anything and prints the minimum. Use 40 (the default) or more.

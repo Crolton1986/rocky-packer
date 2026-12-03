@@ -22,6 +22,20 @@ pvresize "$pv"
 
 lv_name() { local m=${1#/}; echo "${m//\//_}"; }   # /var/log/audit -> var_log_audit
 
+# Check the whole layout fits before creating anything, so a small disk fails with a clear
+# message instead of after half the LVs exist.
+need=0
+for spec in ${LV_LAYOUT:?}; do
+  IFS=: read -r mnt size _ <<<"$spec"
+  [[ $mnt == /* && $size =~ ^[0-9]+$ ]] || die "bad LV_LAYOUT entry: $spec"
+  lvs "$vg/$(lv_name "$mnt")" >/dev/null 2>&1 || need=$((need + size))
+done
+free_mib=$(vgs --noheadings --units m --nosuffix -o vg_free "$vg" | xargs); free_mib=${free_mib%%.*}
+if ((need * 1024 > free_mib)); then
+  die "lv_layout needs ${need} GiB but VG $vg has only $((free_mib / 1024)) GiB free after growing the disk. Raise disk_size_gb (root is about 10 GiB, so use at least $((need + 11))) or shrink lv_layout."
+fi
+log "lv_layout needs ${need} GiB, VG $vg has $((free_mib / 1024)) GiB free"
+
 declare -a mounts=()
 for spec in ${LV_LAYOUT:?}; do
   IFS=: read -r mnt size opts <<<"$spec"
