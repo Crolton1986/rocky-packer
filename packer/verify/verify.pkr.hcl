@@ -19,7 +19,6 @@ variable "boot_type" {
 
 locals {
   repo_root = abspath("${path.root}/../..")
-  remote    = "/home/verify/verify"
   clones    = { a = "verify-a", b = "verify-b" }
 }
 
@@ -80,7 +79,7 @@ build {
       "EXPECTED_HOSTNAME=${local.clones[trimprefix(source.name, "clone_")]}",
       "CIS_LEVEL=${var.cis_level}",
       "BUILD_DIR=/home/verify",
-      "OUT_DIR=${local.remote}",
+      "OUT_DIR=/home/verify/${source.name}",
     ]
     execute_command = "sudo env {{ .Vars }} bash '{{ .Path }}'"
     script          = "${local.repo_root}/scripts/verify/checks.sh"
@@ -88,9 +87,11 @@ build {
     valid_exit_codes = [0, 1]
   }
 
+  # Packer downloads a directory as <destination>/<its own name>, whatever the slashes say, so
+  # /home/verify/clone_a lands in output/verify/clone_a.
   provisioner "file" {
     direction   = "download"
-    source      = "${local.remote}/"
-    destination = "${var.output_dir}/verify/${source.name}/"
+    source      = "/home/verify/${source.name}/"
+    destination = "${var.output_dir}/verify/"
   }
 }

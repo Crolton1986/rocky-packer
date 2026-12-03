@@ -102,6 +102,33 @@ gpg_verify() {
   [[ $(awk '$2 == "VALIDSIG" {print $NF}' <<<"$status") == "$2" ]]
 }
 
+# The templates ask for the newest Nutanix plugin ('>= floor'). An exact pin or upper bound in the
+# working tree (for example a leftover local edit) silently builds with an old plugin, and
+# plugin 1.2.0 failed VM creation where the current one works. Refuse unless told otherwise.
+check_plugin_constraint() {
+  [[ -z ${ALLOW_PLUGIN_PIN:-} ]] || return 0
+  local t v
+  for t in build verify; do
+    v=$(sed -nE 's/^[[:space:]]*version[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' "$ROOT/packer/$t/plugins.pkr.hcl" | head -1)
+    [[ -z $v || $v =~ ^\>=[[:space:]]*[0-9] ]] \
+      || die "packer/$t/plugins.pkr.hcl pins the Nutanix plugin to '$v', so builds will not use the newest release. Restore it with: git diff packer/ ; git checkout -- packer/   (set ALLOW_PLUGIN_PIN=1 to build with a pin on purpose)"
+  done
+}
+
+# Files that run on the builder VM must use LF. A CRLF checkout breaks bash mid-build with
+# ": invalid option name", so stop early and say how to fix it.
+check_line_endings() {
+  local bad
+  bad=$(cd "$ROOT" && grep -rlI $'\r' scripts hooks scap cloud-init packer 2>/dev/null | head -10 || true)
+  [[ -z $bad ]] || die "CRLF line endings in files that run on Linux:
+$bad
+Fix: git pull (needs .gitattributes), then: git checkout -- scripts hooks scap cloud-init packer"
+}
+
+log_plugin_version() {
+  log "Nutanix plugin: $("$PACKER" plugins installed 2>/dev/null | grep -i nutanix | xargs -n1 basename 2>/dev/null | paste -sd, - || true)"
+}
+
 ensure_packer() {
   local latest current="" os arch zip base
   step "checking the latest Packer version (checkpoint-api.hashicorp.com)"
@@ -171,6 +198,8 @@ make_key() {
 run_build() {
   local now date time; now=$(date -u +%Y%m%d-%H%M); date=${now%-*}; time=${now#*-}
   run_packer "installing Packer plugins for the build template" init -upgrade "$ROOT/packer/build"
+  log_plugin_version
+  rm -rf "$OUT/build"
   run_packer "building the image (create builder VM, provision, CIS hardening, publish to Prism image service)" build -timestamp-ui ${var_file:+-var-file="$var_file"} "${KEY_ARGS[@]}" ${LEVEL_ARGS[@]+"${LEVEL_ARGS[@]}"} \
     -var "output_dir=$OUT" -var "base_image_url=$BASE_URL" -var "base_image_sha256=$BASE_SHA" \
     -var "rocky_minor=$ROCKY_MINOR" -var "image_date=$date" -var "image_time=$time" "$ROOT/packer/build"
@@ -183,12 +212,13 @@ run_verify() {
   local a b
   rm -rf "$OUT/verify"
   run_packer "installing Packer plugins for the verify template" init -upgrade "$ROOT/packer/verify"
+  log_plugin_version
   run_packer "verifying the image (boot two clones from the published image and run checks)" build -timestamp-ui ${var_file:+-var-file="$var_file"} "${KEY_ARGS[@]}" ${LEVEL_ARGS[@]+"${LEVEL_ARGS[@]}"} \
     -var "output_dir=$OUT" -var "image_name=$IMAGE_NAME" "$ROOT/packer/verify"
   step "reading verify results from $OUT/verify"
   for c in clone_a clone_b; do
-    [[ $(cat "$OUT/verify/$c/result" 2>/dev/null) == PASS ]] \
-      || die "verify failed on $c, see $OUT/verify/$c/checks.txt"
+    [[ -f $OUT/verify/$c/result ]] || die "no verify result for $c at $OUT/verify/$c/result (download missing or in another folder)"
+    [[ $(cat "$OUT/verify/$c/result") == PASS ]] || die "verify failed on $c, see $OUT/verify/$c/checks.txt"
   done
   a=$(cat "$OUT/verify/clone_a/machine-id"); b=$(cat "$OUT/verify/clone_b/machine-id")
   [[ -n $a && $a != "$b" ]] || die "clones share machine-id '$a'; generalize did not work"
@@ -241,6 +271,8 @@ run_lint() {
 
 mkdir -p "$OUT"
 ensure_packer
+check_plugin_constraint
+check_line_endings
 if [[ $lint == true ]]; then run_lint; exit 0; fi
 make_key
 if [[ -n $verify_only ]]; then

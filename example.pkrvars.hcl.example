@@ -21,7 +21,7 @@ subnet_name      = "build-subnet"
 # Build VM and image size
 # cpu              = 2
 # memory_mb        = 4096
-# disk_size_gb     = 40        # must fit the ~10 GiB root LV plus lv_layout (21 GiB by default)
+# disk_size_gb     = 40        # must fit the ~10 GiB root LV plus lv_layout (21 GiB by default); 32 or more
 # boot_type        = "uefi"    # "legacy", "uefi" or "secure_boot"
 # lv_layout: separate /home, /var, /var/tmp, /var/log, /var/log/audit; see packer/build/variables.pkr.hcl
 

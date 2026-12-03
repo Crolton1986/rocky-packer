@@ -130,10 +130,12 @@ build {
     ]
   }
 
+  # Packer downloads a directory as <destination>/<its own name>, whatever the slashes say, so
+  # /var/tmp/build lands in output/build.
   provisioner "file" {
     direction   = "download"
-    source      = "/var/tmp/image-build/"
-    destination = "${var.output_dir}/build/"
+    source      = "/var/tmp/build/"
+    destination = "${var.output_dir}/"
   }
 
   provisioner "shell" {

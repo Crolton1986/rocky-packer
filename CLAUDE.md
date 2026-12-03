@@ -11,6 +11,15 @@ credentials anywhere, including commit messages and PR text.
 2. Start from the latest default branch (`git symbolic-ref refs/remotes/origin/HEAD`). If your
    assigned branch is behind it, merge the default branch in before editing.
 
+## Troubleshooting
+
+When asked to troubleshoot, first work out which branch the user is running. Ask if their
+output doesn't show it (`git branch --show-current`, `git log --oneline -3` from their shell).
+Fetch that branch, reproduce against its code, and commit the fix on that same branch. Don't
+fix a different branch, and don't start a new one. If your session's assigned branch differs,
+merge the user's branch into yours or push to theirs only if the user says so. Check the other
+branches for a fix that already exists before writing a new one.
+
 ## While you work
 
 - One branch per session at most. Never open a second branch for a follow-up; keep committing

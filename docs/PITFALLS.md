@@ -47,6 +47,18 @@ step checks again. With `repo_mirror_url`, mirror the `$releasever` tree, not on
 The same applies to the base image: the wrappers always take the newest dated
 GenericCloud image from the directory listing.
 
+## ACCESS_DENIED on "Creating Packer Builder virtual machine" (old plugin pin)
+
+Symptom: the build stops after a few seconds with `ACCESS_DENIED: No permission to access
+the resource`, even though the service account can view and create everything when tested
+directly against the v4 API. Cause seen: a local edit in `packer/*/plugins.pkr.hcl` pinned the
+Nutanix plugin to `= 1.2.0`. That version's VM-create failed for the account (the failing
+Prism task says `Unauthorized Op`), and the current plugin does not. The templates ask for
+`>= 1.3.1` and the wrappers run `packer init -upgrade` so builds use the newest release; the
+wrappers now stop if either file has an exact pin or upper bound (`ALLOW_PLUGIN_PIN=1`
+overrides it) and log the plugin version they installed. To see which plugin ran, look for
+`packer-plugin-nutanix_v<version>` in a `PACKER_LOG=1` log or in `output/build-info.txt`.
+
 ## Mirrors and Prism reachability
 
 Prism Central, not your build host, downloads the base qcow2. If Prism has no internet
@@ -59,3 +71,55 @@ Anything in user-data `runcmd` that fails shows up in `cloud-init status --long`
 1) and `/var/log/cloud-init-output.log`. The example first-boot script also writes
 `/var/lib/firstboot/status` and logs to the journal and console, so a failure is visible
 even from the Prism console.
+
+## `: invalid option name` in the first provisioner (CRLF line endings)
+
+Symptom: the builder VM is created and SSH connects, then `00-repos.sh` fails with
+`: invalid option name` and exit status 2.
+
+Cause: a Windows checkout with `core.autocrlf=true` converted the shell scripts to CRLF. Bash reads
+`set -o pipefail\r` and rejects the option. `.gitattributes` now forces LF for everything that runs
+on Linux, and both wrappers stop before building if they find a CR in those files.
+
+Fix on an existing checkout: `git pull`, then
+`git checkout -- scripts hooks scap cloud-init packer` to re-check the files out with LF.
+
+## `insufficient free space` creating logical volumes
+
+Symptom: `20-lvm-layout.sh` fails at `lvcreate` with `Volume group "rocky" has insufficient free space`.
+
+Cause: `disk_size_gb` is too small. The default `lv_layout` needs 21 GiB on top of the root LV
+(about 10 GiB), so `disk_size_gb = 30` falls 1 GiB short. The script now checks this before it
+creates anything and prints the minimum. Use 40 (the default) or more.
+
+## `find: cannot delete ... rpc_pipefs: Device or resource busy` in 21-lvm-cleanup.sh
+
+Cause: `rpc_pipefs` was mounted on `/var/lib/nfs/rpc_pipefs` of the root LV before the new `/var`
+LV was mounted over it. That is the only mount order that makes `rmdir` on the root LV's copy fail
+with EBUSY. Why it happens is not confirmed: systemd normally orders a mount after the mounts above
+it. On a built VM, `grep -E ' /var | rpc_pipefs ' /proc/self/mountinfo` and
+`systemctl show var-lib-nfs-rpc_pipefs.mount -p After -p Requires -p FragmentPath` would show it.
+
+The hidden mount cannot be unmounted: `findmnt` lists it at `/var/lib/nfs/rpc_pipefs`, but `umount`
+on that path resolves through the `/var` LV and never reaches it. Detaching it would mean
+unmounting `/var` mid-build. It is gone after the next reboot anyway. So the script deletes
+everything it can, logs what `find` could not delete, and fails only if a non-directory file is
+left. Three empty directories (`/var/lib`, `/var/lib/nfs`, `/var/lib/nfs/rpc_pipefs`) stay on the
+root LV, which costs nothing.
+
+## `FAILED rc=1 at line ...` in the log, but the build carries on and publishes
+
+Cause: `common.sh` sets `set -E`, so its ERR trap also runs inside `$(...)`. There `exit` only
+leaves the subshell, and a line like `echo "kernel=$(rpm -q --last kernel | ...)"` still
+succeeds, so the script logged FAILED and then exited 0. `60-manifest.sh` hit this on Rocky 10,
+where the image has `kernel-core` but not the `kernel` meta-package. The trap now stops the
+whole script when it fires in a subshell, and the manifest records `uname -r` instead.
+
+## `verify failed on clone_a` although both clones print `verify result: PASS`
+
+Cause: Packer's file provisioner downloads a directory as `<destination>/<its own name>`. The
+remote `scp -rf` sends the directory itself first, so a trailing slash on `source` does not
+change that. The results landed in `output/verify/clone_a/verify/` and the build files in
+`output/build/image-build/`, where nothing looked. The remote directories are now named after
+the local folders (`/var/tmp/build`, `/home/verify/clone_a`) and downloaded into their parent.
+The wrappers also clear `output/build` before a build and say when a result file is missing.
