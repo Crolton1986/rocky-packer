@@ -199,6 +199,7 @@ run_build() {
   local now date time; now=$(date -u +%Y%m%d-%H%M); date=${now%-*}; time=${now#*-}
   run_packer "installing Packer plugins for the build template" init -upgrade "$ROOT/packer/build"
   log_plugin_version
+  rm -rf "$OUT/build"
   run_packer "building the image (create builder VM, provision, CIS hardening, publish to Prism image service)" build -timestamp-ui ${var_file:+-var-file="$var_file"} "${KEY_ARGS[@]}" ${LEVEL_ARGS[@]+"${LEVEL_ARGS[@]}"} \
     -var "output_dir=$OUT" -var "base_image_url=$BASE_URL" -var "base_image_sha256=$BASE_SHA" \
     -var "rocky_minor=$ROCKY_MINOR" -var "image_date=$date" -var "image_time=$time" "$ROOT/packer/build"
@@ -216,8 +217,8 @@ run_verify() {
     -var "output_dir=$OUT" -var "image_name=$IMAGE_NAME" "$ROOT/packer/verify"
   step "reading verify results from $OUT/verify"
   for c in clone_a clone_b; do
-    [[ $(cat "$OUT/verify/$c/result" 2>/dev/null) == PASS ]] \
-      || die "verify failed on $c, see $OUT/verify/$c/checks.txt"
+    [[ -f $OUT/verify/$c/result ]] || die "no verify result for $c at $OUT/verify/$c/result (download missing or in another folder)"
+    [[ $(cat "$OUT/verify/$c/result") == PASS ]] || die "verify failed on $c, see $OUT/verify/$c/checks.txt"
   done
   a=$(cat "$OUT/verify/clone_a/machine-id"); b=$(cat "$OUT/verify/clone_b/machine-id")
   [[ -n $a && $a != "$b" ]] || die "clones share machine-id '$a'; generalize did not work"

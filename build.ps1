@@ -309,6 +309,7 @@ try {
     $time = $now.ToString('HHmm')
     Invoke-Native $Packer @('init', '-upgrade', (Join-Path $Root 'packer/build')) 'installing Packer plugins for the build template'
     Write-PluginVersion
+    Remove-Item (Join-Path $Out 'build') -Recurse -Force -ErrorAction SilentlyContinue
     Invoke-Native $Packer (@('build', '-timestamp-ui') + (Get-VarFileArgs) + $keyArgs + @(
         '-var', "output_dir=$Out", '-var', "base_image_url=$($base.Url)", '-var', "base_image_sha256=$($base.Sha)",
         '-var', "rocky_minor=$($base.Minor)", '-var', "image_date=$date", '-var', "image_time=$time", (Join-Path $Root 'packer/build'))) 'building the image (create builder VM, provision, CIS hardening, publish to Prism image service)'
@@ -328,7 +329,8 @@ try {
     Set-Step "reading verify results from $Out\verify"
     foreach ($c in 'clone_a', 'clone_b') {
       $r = Join-Path $Out "verify/$c/result"
-      if (-not (Test-Path $r) -or (Get-Content $r -Raw).Trim() -ne 'PASS') { Die "verify failed on $c, see $Out/verify/$c/checks.txt" }
+      if (-not (Test-Path $r)) { Die "no verify result for $c at $r (download missing or in another folder)" }
+      if ((Get-Content $r -Raw).Trim() -ne 'PASS') { Die "verify failed on $c, see $Out/verify/$c/checks.txt" }
     }
     $a = (Get-Content (Join-Path $Out 'verify/clone_a/machine-id') -Raw).Trim()
     $b = (Get-Content (Join-Path $Out 'verify/clone_b/machine-id') -Raw).Trim()

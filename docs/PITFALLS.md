@@ -114,3 +114,12 @@ leaves the subshell, and a line like `echo "kernel=$(rpm -q --last kernel | ...)
 succeeds, so the script logged FAILED and then exited 0. `60-manifest.sh` hit this on Rocky 10,
 where the image has `kernel-core` but not the `kernel` meta-package. The trap now stops the
 whole script when it fires in a subshell, and the manifest records `uname -r` instead.
+
+## `verify failed on clone_a` although both clones print `verify result: PASS`
+
+Cause: Packer's file provisioner downloads a directory as `<destination>/<its own name>`. The
+remote `scp -rf` sends the directory itself first, so a trailing slash on `source` does not
+change that. The results landed in `output/verify/clone_a/verify/` and the build files in
+`output/build/image-build/`, where nothing looked. The remote directories are now named after
+the local folders (`/var/tmp/build`, `/home/verify/clone_a`) and downloaded into their parent.
+The wrappers also clear `output/build` before a build and say when a result file is missing.

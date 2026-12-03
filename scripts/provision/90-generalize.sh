@@ -6,7 +6,7 @@ source "${BUILD_DIR:?}/scripts/lib/common.sh"
 require_root
 
 dnf -q clean all
-rm -rf /var/cache/dnf/* /var/tmp/image-build /mnt/image-stage /mnt/image-rootfs
+rm -rf /var/cache/dnf/* /var/tmp/build /mnt/image-stage /mnt/image-rootfs
 
 cat > /usr/local/sbin/image-finalize <<'FIN'
 #!/bin/bash

@@ -3,7 +3,7 @@
 set -Eeuo pipefail
 shopt -s nullglob
 
-ARTIFACT_DIR=${ARTIFACT_DIR:-/var/tmp/image-build}
+ARTIFACT_DIR=${ARTIFACT_DIR:-/var/tmp/build}   # downloaded as output/build/
 SCRIPT_NAME=$(basename "${BASH_SOURCE[1]:-$0}")
 
 log() { printf '%s [%s] %s\n' "$(date -u +%FT%TZ)" "$SCRIPT_NAME" "$*" >&2; }
