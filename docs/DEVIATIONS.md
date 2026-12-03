@@ -12,6 +12,8 @@ If you add a rule to a tailoring file, add it here in the same commit.
 |---|---|
 | `grub2_password` | Needs a bootloader password baked into the image. That is a shared secret in every clone, which the image must not contain. Set one per VM after deploy if you need it; console access on AHV is already gated by Prism RBAC. |
 | `ensure_root_password_configured` | Root has no password and stays locked. Accounts come from user-data with SSH keys, and sudo is the way to root. |
+| `ensure_redhat_gpgkey_installed` | Checks for Red Hat's own release key, which a Rocky system never has. Rocky's key is installed and dnf verifies every package against it. |
+| `service_systemd-journal-upload_enabled` | Needs the address of a central log server, which differs per site and per VM. Configure `systemd-journal-upload` or rsyslog forwarding in user-data or config management after deploy. |
 | `sshd_limit_user_access` | Requires `AllowUsers`/`AllowGroups` in sshd. The image cannot know which accounts user-data will create, so any value would lock out the first user. Add it in user-data if you have a fixed admin group. |
 
 ## Level 2 only
