@@ -94,8 +94,15 @@ creates anything and prints the minimum. Use 40 (the default) or more.
 
 ## `find: cannot delete ... rpc_pipefs: Device or resource busy` in 21-lvm-cleanup.sh
 
-Cause: an early-boot unit mounts `rpc_pipefs` on `/var/lib/nfs/rpc_pipefs` of the root LV before the
-new `/var` LV is mounted over it. That mount is hidden, so it does not show up under the bind view,
-and `find` cannot delete a mountpoint. Unmounting does not help (the first attempt did not). The
-script now deletes everything it can and fails only if a non-directory file is left behind. A few
-empty directories under the shadowed `/var/lib/nfs` remain, which costs nothing.
+Cause: `rpc_pipefs` was mounted on `/var/lib/nfs/rpc_pipefs` of the root LV before the new `/var`
+LV was mounted over it. That is the only mount order that makes `rmdir` on the root LV's copy fail
+with EBUSY. Why it happens is not confirmed: systemd normally orders a mount after the mounts above
+it. On a built VM, `grep -E ' /var | rpc_pipefs ' /proc/self/mountinfo` and
+`systemctl show var-lib-nfs-rpc_pipefs.mount -p After -p Requires -p FragmentPath` would show it.
+
+The hidden mount cannot be unmounted: `findmnt` lists it at `/var/lib/nfs/rpc_pipefs`, but `umount`
+on that path resolves through the `/var` LV and never reaches it. Detaching it would mean
+unmounting `/var` mid-build. It is gone after the next reboot anyway. So the script deletes
+everything it can, logs what `find` could not delete, and fails only if a non-directory file is
+left. Three empty directories (`/var/lib`, `/var/lib/nfs`, `/var/lib/nfs/rpc_pipefs`) stay on the
+root LV, which costs nothing.

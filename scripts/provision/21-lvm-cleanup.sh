@@ -18,13 +18,20 @@ for spec in ${LV_LAYOUT:?}; do
   # Only top-level trees hold shadowed data on the root fs.
   [[ $(findmnt -no SOURCE "$(dirname "$mnt")") == "$root_src" ]] || continue
   log "removing shadowed copy of $mnt on the root LV"
-  # An early-boot unit can mount rpc_pipefs on /var/lib/nfs/rpc_pipefs of the root LV before the
-  # new /var LV covers it. That hidden mount is not visible under $bind, and find cannot delete
-  # a mountpoint (EBUSY). Delete what can be deleted, then require that only directories remain.
-  find "$bind$mnt" -mindepth 1 -xdev -delete 2>/dev/null || true
-  left=$(find "$bind$mnt" -mindepth 1 -xdev ! -type d | head -5)
+  # rpc_pipefs can be mounted on /var/lib/nfs/rpc_pipefs of the root LV before the /var LV covers
+  # it. umount resolves that path through the /var LV, so the hidden mount cannot be detached
+  # without unmounting /var, and rmdir on its mountpoint fails with EBUSY. Delete what can be
+  # deleted, log what could not, then require that only (empty) directories remain.
+  errs=$(find "$bind$mnt" -mindepth 1 -xdev -delete 2>&1) || true
+  if [[ -n $errs ]]; then
+    log "$mnt: find could not delete $(wc -l <<<"$errs") entries (expected for a hidden mountpoint and its parents):"$'\n'"$(sed -n '1,20p' <<<"$errs")"
+  fi
+  # head closes the pipe early; without || true, pipefail turns find's SIGPIPE into rc=141
+  # and the ERR trap exits before die can list the files.
+  left=$(find "$bind$mnt" -mindepth 1 -xdev ! -type d | head -5 || true)
   [[ -z $left ]] || die "could not remove shadowed files under $mnt: $left"
-  log "$mnt: shadowed files removed ($(find "$bind$mnt" -mindepth 1 -xdev -type d | wc -l) empty mountpoint dirs remain)"
+  dirs=$(find "$bind$mnt" -mindepth 1 -xdev -type d | wc -l)
+  ((dirs == 0)) || log "$mnt: $dirs empty directories remain on the root LV (a hidden mountpoint and its parents)"
 done
 
 restorecon -R /home /var >/dev/null
