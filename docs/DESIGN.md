@@ -14,7 +14,7 @@ build.sh / build.ps1
        build VM boots with a temporary `packer` user (cloud-init, key only)
        00 repos      optional mirror, guards against hardcoded minors and duplicate repo ids
        10 update     dnf upgrade, required packages, fail if the minor moved
-       20 lvm        grow PV, create LVs, copy data, fstab, tmp.mount
+       20 lvm        grow PV, create LVs, copy data, fstab (incl. /tmp tmpfs)
        -- reboot --
        21 cleanup    free shadowed data on the root LV, relabel
        30 base       UTC, chrony, cloud-init datasources, firewalld, sshd, userns

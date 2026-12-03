@@ -68,9 +68,12 @@ done
 
 for ((i=${#mounts[@]}-1; i>=0; i--)); do umount "$STAGE${mounts[i]}"; done
 
-# /tmp as tmpfs (systemd ships tmp.mount); CIS mount options are applied by the SSG profile.
+# /tmp as tmpfs from fstab, with the CIS options. SSG's /tmp remediation only edits fstab, so
+# systemd's stock tmp.mount (no fstab line) would leave /tmp without noexec. The size and
+# inode limits match tmp.mount's defaults.
 systemctl unmask tmp.mount >/dev/null 2>&1 || true
-systemctl enable tmp.mount
+grep -qE '^\S+\s+/tmp\s' /etc/fstab || \
+  echo 'tmpfs /tmp tmpfs defaults,mode=1777,strictatime,nosuid,nodev,noexec,size=50%,nr_inodes=1m 0 0' >> /etc/fstab
 
 systemctl daemon-reload
 findmnt --verify --tab-file /etc/fstab >/dev/null || die "fstab does not verify"
