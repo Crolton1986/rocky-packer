@@ -17,8 +17,13 @@ IMAGE_DIR_URL=${ROCKY_IMAGE_DIR_URL:-https://dl.rockylinux.org/pub/rocky/10/imag
 ROCKY_FPR=FC226859C0860BF0DDB95B085B106C736FEDFC85      # Rocky Linux 10 release key
 HASHICORP_FPR=C874011F0AB405110D02105534365D9472D7468F  # HashiCorp security key
 
+STEP="starting up"
 log() { printf '==> %s\n' "$*" >&2; }
-die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+die() { printf 'ERROR: %s\n       while: %s\n' "$*" "$STEP" >&2; exit 1; }
+# step TEXT: record what the script is doing, so a failure can say where it stopped.
+step() { STEP=$*; printf -- '--> %s\n' "$*" >&2; }
+# Any command that fails outside run_packer reports its line, command and the current step.
+trap 'printf "ERROR: line %s: %s (exit %s)\n       while: %s\n" "$LINENO" "$BASH_COMMAND" "$?" "$STEP" >&2' ERR
 need() { command -v "$1" >/dev/null || die "$1 is required"; }
 
 var_file=""; skip_verify=false; verify_only=""; lint=false
@@ -44,6 +49,49 @@ fi
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK" "$OUT/.keys"' EXIT
 
+# explain_failure WHAT RC LOGFILE: say what failed, the last Packer step reached, the
+# error lines, and the Nutanix permission or setting that usually causes them.
+explain_failure() {
+  local what=$1 rc=$2 file=$3 last errs hint=""
+  last=$(grep -E '==> [A-Za-z0-9_.-]+: ' "$file" | grep -Eiv 'unable|error|denied|fail' | tail -1 | sed -E 's/^[^=]*==> //') || true
+  errs=$(grep -Ei 'error|denied|fail|unable|timeout|refused|x509|unauthor|forbidden|not found' "$file" | tail -8) || true
+  {
+    printf '\nERROR: %s failed (exit %s)\n' "$what" "$rc"
+    [[ -z $last ]] || printf '  last Packer step: %s\n' "$last"
+    [[ -z $errs ]] || printf '  error output:\n%s\n' "$(sed 's/^/    /' <<<"$errs")"
+    if grep -qE 'ACCESS_DENIED|No permission' "$file"; then
+      case $last in
+        *'Creating Packer Builder virtual machine'*) hint="needs Create Virtual Machine, plus View on the cluster, subnet and the base image." ;;
+        *[Ii]mage*|*[Uu]pload*|*[Dd]ownload*) hint="needs Create/Update Image (and View Image) on Prism Central." ;;
+        *'Power'*|*'power'*) hint="needs Update Virtual Machine Power State." ;;
+        *[Dd]elete*|*'Destroy'*|*'Clean'*) hint="needs Delete Virtual Machine / Delete Image." ;;
+        *) hint="needs a role granting the permission for that operation." ;;
+      esac
+      printf '  hint: Prism denied access. "%s" %s\n' "${last:-$what}" "$hint"
+      printf '        Check the user/service account role and that it covers this cluster and project.\n'
+    fi
+    grep -qE 'api\.github\.com|github\.com/.*plugin' "$file" && printf '  hint: Packer could not download its Nutanix plugin from GitHub. Check proxy/firewall access to github.com and api.github.com (rate limits or a 403 also show up here). Set GITHUB_TOKEN to raise the rate limit.\n'
+    grep -qEi '\b401\b|unauthorized|authentication failed|invalid credentials' "$file" && printf '  hint: Prism rejected the credentials. Check NUTANIX_API_KEY, or NUTANIX_USERNAME and NUTANIX_PASSWORD.\n'
+    grep -qE 'x509|certificate' "$file" && printf '  hint: TLS certificate problem talking to Prism Central. For a self-signed cert set nutanix_insecure = true in the var file.\n'
+    grep -qE 'no such host|connection refused|i/o timeout|dial tcp' "$file" && printf '  hint: cannot reach Prism Central. Check nutanix_endpoint/NUTANIX_ENDPOINT, DNS, VPN and port 9440.\n'
+    grep -qE 'Timeout waiting for SSH' "$file" && printf '  hint: the VM booted but SSH never answered. Check the subnet has DHCP and this host can route to it.\n'
+    printf '  while: %s\n' "$STEP"
+  } >&2
+}
+
+# run_packer DESCRIPTION ARGS...: run Packer, keep a copy of its output, explain failures.
+run_packer() {
+  local what=$1 out; shift
+  step "$what"
+  out=$(mktemp "$WORK/packer-XXXXXX.log")
+  local rc=0
+  "$PACKER" "$@" 2>&1 | tee "$out" && return 0 || rc=${PIPESTATUS[0]}
+  explain_failure "packer $1 ($what)" "$rc" "$out"
+  mkdir -p "$OUT" && cp "$out" "$OUT/last-packer-failure.log" 2>/dev/null \
+    && printf '  saved copy: %s\n' "$OUT/last-packer-failure.log" >&2
+  exit 1
+}
+
 # gpg_verify KEYFILE FINGERPRINT SIG DATA: good signature from that exact primary key.
 gpg_verify() {
   local home=$WORK/gnupg-$RANDOM
@@ -56,6 +104,7 @@ gpg_verify() {
 
 ensure_packer() {
   local latest current="" os arch zip base
+  step "checking the latest Packer version (checkpoint-api.hashicorp.com)"
   latest=$(curl -fsS https://checkpoint-api.hashicorp.com/v1/check/packer \
     | grep -oE '"current_version":"[^"]+"' | cut -d'"' -f4)
   [[ -n $latest ]] || die "could not read the current Packer version"
@@ -68,10 +117,11 @@ ensure_packer() {
   case $(uname -m) in x86_64) arch=amd64 ;; aarch64|arm64) arch=arm64 ;; *) die "unsupported arch" ;; esac
   base=https://releases.hashicorp.com/packer/$latest
   zip=packer_${latest}_${os}_${arch}.zip
-  log "downloading Packer $latest"
+  step "downloading Packer $latest from releases.hashicorp.com"
   curl -fsSL -o "$WORK/$zip" "$base/$zip"
   curl -fsSL -o "$WORK/SHA256SUMS" "$base/packer_${latest}_SHA256SUMS"
   curl -fsSL -o "$WORK/SHA256SUMS.sig" "$base/packer_${latest}_SHA256SUMS.sig"
+  step "verifying the Packer download signature and checksum"
   gpg_verify "$ROOT/keys/hashicorp.asc" "$HASHICORP_FPR" "$WORK/SHA256SUMS.sig" "$WORK/SHA256SUMS" \
     || die "Packer SHA256SUMS signature check failed"
   (cd "$WORK" && grep " $zip\$" SHA256SUMS | sha256sum -c --quiet -) || die "Packer checksum mismatch"
@@ -83,10 +133,12 @@ ensure_packer() {
 # Newest dated GenericCloud-LVM image, checksum signed by the Rocky key.
 resolve_base() {
   local name sum
+  step "finding the newest Rocky image at $IMAGE_DIR_URL"
   name=$(curl -fsS "$IMAGE_DIR_URL/" \
     | grep -oE 'Rocky-10-GenericCloud-LVM-10\.[0-9]+-[0-9]{8}\.[0-9]+\.x86_64\.qcow2"' \
     | tr -d '"' | sort -uV | tail -1)
   [[ -n $name ]] || die "no GenericCloud-LVM image found at $IMAGE_DIR_URL"
+  step "downloading and verifying the signed CHECKSUM for $name"
   curl -fsS -o "$WORK/CHECKSUM" "$IMAGE_DIR_URL/$name.CHECKSUM"
   curl -fsS -o "$WORK/CHECKSUM.asc" "$IMAGE_DIR_URL/$name.CHECKSUM.asc"
   gpg_verify "$ROOT/keys/RPM-GPG-KEY-Rocky-10" "$ROCKY_FPR" "$WORK/CHECKSUM.asc" "$WORK/CHECKSUM" \
@@ -108,6 +160,7 @@ if [[ -n ${CIS_LEVEL:-} ]]; then
 fi
 
 make_key() {
+  step "generating a throwaway SSH build key in $OUT/.keys"
   mkdir -p "$OUT/.keys"
   rm -f "$OUT/.keys/build_ed25519"*
   ssh-keygen -q -t ed25519 -N '' -C rocky-packer-build -f "$OUT/.keys/build_ed25519"
@@ -117,8 +170,8 @@ make_key() {
 
 run_build() {
   local now date time; now=$(date -u +%Y%m%d-%H%M); date=${now%-*}; time=${now#*-}
-  "$PACKER" init -upgrade "$ROOT/packer/build"
-  "$PACKER" build -timestamp-ui ${var_file:+-var-file="$var_file"} "${KEY_ARGS[@]}" ${LEVEL_ARGS[@]+"${LEVEL_ARGS[@]}"} \
+  run_packer "installing Packer plugins for the build template" init -upgrade "$ROOT/packer/build"
+  run_packer "building the image (create builder VM, provision, CIS hardening, publish to Prism image service)" build -timestamp-ui ${var_file:+-var-file="$var_file"} "${KEY_ARGS[@]}" ${LEVEL_ARGS[@]+"${LEVEL_ARGS[@]}"} \
     -var "output_dir=$OUT" -var "base_image_url=$BASE_URL" -var "base_image_sha256=$BASE_SHA" \
     -var "rocky_minor=$ROCKY_MINOR" -var "image_date=$date" -var "image_time=$time" "$ROOT/packer/build"
   IMAGE_NAME=$(grep -oE '"image_name": *"[^"]+"' "$OUT/packer-manifest.json" | tail -1 | cut -d'"' -f4)
@@ -129,9 +182,10 @@ run_build() {
 run_verify() {
   local a b
   rm -rf "$OUT/verify"
-  "$PACKER" init -upgrade "$ROOT/packer/verify"
-  "$PACKER" build -timestamp-ui ${var_file:+-var-file="$var_file"} "${KEY_ARGS[@]}" ${LEVEL_ARGS[@]+"${LEVEL_ARGS[@]}"} \
+  run_packer "installing Packer plugins for the verify template" init -upgrade "$ROOT/packer/verify"
+  run_packer "verifying the image (boot two clones from the published image and run checks)" build -timestamp-ui ${var_file:+-var-file="$var_file"} "${KEY_ARGS[@]}" ${LEVEL_ARGS[@]+"${LEVEL_ARGS[@]}"} \
     -var "output_dir=$OUT" -var "image_name=$IMAGE_NAME" "$ROOT/packer/verify"
+  step "reading verify results from $OUT/verify"
   for c in clone_a clone_b; do
     [[ $(cat "$OUT/verify/$c/result" 2>/dev/null) == PASS ]] \
       || die "verify failed on $c, see $OUT/verify/$c/checks.txt"
@@ -144,6 +198,7 @@ run_verify() {
 }
 
 write_info() {
+  step "writing build-info.txt and SHA256SUMS"
   {
     echo "image_name=$IMAGE_NAME"
     echo "packer=$("$PACKER" version | head -1)"
@@ -159,6 +214,7 @@ write_info() {
 
 # Static checks with placeholder values. Plugin download still needs github.com.
 run_lint() {
+  step "lint: preparing placeholder values"
   local k=$WORK/lint_ed25519 sha
   ssh-keygen -q -t ed25519 -N '' -f "$k"
   sha=$(printf '%064d' 0)
@@ -166,13 +222,13 @@ run_lint() {
                 -var "ssh_public_key=$(cat "$k.pub")")
   export NUTANIX_ENDPOINT=${NUTANIX_ENDPOINT:-pc.example.invalid}
   export NUTANIX_USERNAME=${NUTANIX_USERNAME:-lint} NUTANIX_PASSWORD=${NUTANIX_PASSWORD:-lint}
-  "$PACKER" fmt -check -recursive -diff "$ROOT/packer"
-  "$PACKER" init "$ROOT/packer/build" >/dev/null
-  "$PACKER" validate "${common[@]}" -var base_image_url=https://example.invalid/base.qcow2 \
+  run_packer "lint: packer fmt" fmt -check -recursive -diff "$ROOT/packer"
+  run_packer "lint: packer init" init "$ROOT/packer/build" >/dev/null
+  run_packer "lint: validate build template (CIS level 1)" validate "${common[@]}" -var base_image_url=https://example.invalid/base.qcow2 \
     -var "base_image_sha256=$sha" -var rocky_minor=10.0 "$ROOT/packer/build"
-  "$PACKER" validate "${common[@]}" -var cis_level=2 -var base_image_url=https://example.invalid/base.qcow2 \
+  run_packer "lint: validate build template (CIS level 2)" validate "${common[@]}" -var cis_level=2 -var base_image_url=https://example.invalid/base.qcow2 \
     -var "base_image_sha256=$sha" -var rocky_minor=10.0 "$ROOT/packer/build"
-  "$PACKER" validate "${common[@]}" -var image_name=lint "$ROOT/packer/verify"
+  run_packer "lint: validate verify template" validate "${common[@]}" -var image_name=lint "$ROOT/packer/verify"
   cmp -s "$ROOT/packer/build/connection.pkr.hcl" "$ROOT/packer/verify/connection.pkr.hcl" \
     || die "packer/build/connection.pkr.hcl and packer/verify/connection.pkr.hcl differ"
   if command -v shellcheck >/dev/null; then

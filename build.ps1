@@ -36,14 +36,64 @@ $ImageDirUrl = if ($env:ROCKY_IMAGE_DIR_URL) { $env:ROCKY_IMAGE_DIR_URL } else {
 $RockyFpr = 'FC226859C0860BF0DDB95B085B106C736FEDFC85'
 $HashicorpFpr = 'C874011F0AB405110D02105534365D9472D7468F'
 
+$script:Step = 'starting up'
+$script:Reported = $false
+$script:Failed = $false
+$script:GpgDetail = @()
 function Log([string]$m) { Write-Host "==> $m" }
 function Die([string]$m) { throw "ERROR: $m" }
 function Need([string]$c) { if (-not (Get-Command $c -ErrorAction SilentlyContinue)) { Die "$c is required on PATH" } }
+# Record what the script is doing, so a failure can say where it stopped.
+function Set-Step([string]$m) { $script:Step = $m; Write-Host "--> $m" }
 
-# Run a native command and stop on a non-zero exit code.
-function Invoke-Native([string]$Exe, [string[]]$Arguments) {
-  & $Exe @Arguments
-  if ($LASTEXITCODE -ne 0) { Die "$Exe exited with $LASTEXITCODE" }
+# Say what failed, the last Packer step reached, the error lines, and the Nutanix
+# permission or setting that usually causes them.
+function Write-Failure([string]$What, [int]$Code, [string[]]$Lines, [string]$SavedTo) {
+  $text = $Lines -join "`n"
+  $last = $Lines | Where-Object { $_ -match '==> [\w.-]+: ' -and $_ -notmatch '(?i)unable|error|denied|fail' } |
+    Select-Object -Last 1
+  if ($last) { $last = $last -replace '^.*?==> ', '' }
+  $errs = $Lines | Where-Object { $_ -match '(?i)error|denied|fail|unable|timeout|refused|x509|unauthor|forbidden|not found' } | Select-Object -Last 8
+  $o = @('', "ERROR: $What failed (exit $Code)")
+  if ($last) { $o += "  last Packer step: $last" }
+  if ($errs) { $o += '  error output:'; $o += $errs | ForEach-Object { "    $_" } }
+  if ($text -match 'ACCESS_DENIED|No permission') {
+    $need = switch -Regex ($last) {
+      'Creating Packer Builder virtual machine' { 'needs Create Virtual Machine, plus View on the cluster, subnet and the base image.'; break }
+      '(?i)image|upload|download' { 'needs Create/Update Image (and View Image) on Prism Central.'; break }
+      '(?i)power' { 'needs Update Virtual Machine Power State.'; break }
+      '(?i)delete|destroy|clean' { 'needs Delete Virtual Machine / Delete Image.'; break }
+      default { 'needs a role granting the permission for that operation.' }
+    }
+    $o += "  hint: Prism denied access. `"$(if ($last) { $last } else { $What })`" $need"
+    $o += '        Check the user/service account role and that it covers this cluster and project.'
+  }
+  if ($text -match 'api\.github\.com|github\.com/.*plugin') { $o += '  hint: Packer could not download its Nutanix plugin from GitHub. Check proxy/firewall access to github.com and api.github.com (GitHub rate limits or a 403 also show up here). Set GITHUB_TOKEN to raise the rate limit.' }
+  if ($text -match '(?i)\b401\b|unauthorized|authentication failed|invalid credentials') { $o += '  hint: Prism rejected the credentials. Check NUTANIX_API_KEY, or NUTANIX_USERNAME and NUTANIX_PASSWORD.' }
+  if ($text -match 'x509|certificate') { $o += '  hint: TLS certificate problem talking to Prism Central. For a self-signed cert set nutanix_insecure = true in the var file.' }
+  if ($text -match 'no such host|connection refused|i/o timeout|dial tcp') { $o += '  hint: cannot reach Prism Central. Check nutanix_endpoint/NUTANIX_ENDPOINT, DNS, VPN and port 9440.' }
+  if ($text -match 'Timeout waiting for SSH') { $o += '  hint: the VM booted but SSH never answered. Check the subnet has DHCP and this host can route to it.' }
+  $o += "  while: $script:Step"
+  if ($SavedTo) { $o += "  saved copy: $SavedTo" }
+  $o | ForEach-Object { Write-Host $_ -ForegroundColor Red }
+}
+
+# Run a native command, keep a copy of its output, and explain a non-zero exit code.
+function Invoke-Native([string]$Exe, [string[]]$Arguments, [string]$What) {
+  if ($What) { Set-Step $What } else { $What = "$(Split-Path $Exe -Leaf) $($Arguments[0])" }
+  $captured = [System.Collections.Generic.List[string]]::new()
+  & $Exe @Arguments 2>&1 | ForEach-Object { $line = "$_"; $captured.Add($line); Write-Host $line }
+  if ($LASTEXITCODE -ne 0) {
+    $saved = $null
+    try {
+      New-Item -ItemType Directory -Force $Out | Out-Null
+      $saved = Join-Path $Out 'last-packer-failure.log'
+      Set-Content $saved $captured
+    } catch { $saved = $null }
+    Write-Failure "$(Split-Path $Exe -Leaf) $($Arguments[0]) ($What)" $LASTEXITCODE $captured $saved
+    $script:Reported = $true
+    throw "$What failed"
+  }
 }
 
 # gpg.exe from PATH, otherwise the copy Git for Windows ships in <Git>\usr\bin.
@@ -65,19 +115,29 @@ function Find-Gpg {
 }
 
 function Test-GpgSignature([string]$KeyFile, [string]$Fpr, [string]$Sig, [string]$Data) {
-  # Git's gpg is an MSYS build; forward slashes keep its path handling simple.
-  $KeyFile, $Sig, $Data = @($KeyFile, $Sig, $Data) -replace '\\', '/'
+  # Git's gpg is an MSYS build and treats 'C:/x' as a relative path, so hand it /c/x.
+  $msys = { param($p) if ($IsWindows) { $p -replace '^([A-Za-z]):', { '/' + $_.Groups[1].Value.ToLower() } -replace '\\', '/' } else { $p } }
   $home_ = Join-Path $Work ("gnupg-" + [guid]::NewGuid().ToString('N'))
   New-Item -ItemType Directory $home_ | Out-Null
-  $home_ = $home_ -replace '\\', '/'
-  & $Gpg --homedir $home_ --batch -q --import $KeyFile 2>$null
-  $status = & $Gpg --homedir $home_ --batch --status-fd 1 --verify $Sig $Data 2>$null
-  if ($LASTEXITCODE -ne 0) { return $false }
-  $valid = $status | Where-Object { $_ -match '^\[GNUPG:\] VALIDSIG ' } | ForEach-Object { ($_ -split ' ')[-1] }
-  return ($valid -contains $Fpr)
+  $KeyFile, $Sig, $Data, $home_ = @($KeyFile, $Sig, $Data, $home_) | ForEach-Object { & $msys $_ }
+  # Public keys only: skip gpg-agent (it often can't start under Git's MSYS gpg) and judge by the verify result.
+  $imp = & $Gpg --homedir $home_ --batch --no-autostart --import $KeyFile 2>&1
+  $impCode = $LASTEXITCODE
+  $status = & $Gpg --homedir $home_ --batch --no-autostart --status-fd 1 --verify $Sig $Data 2>&1
+  $verCode = $LASTEXITCODE
+  $script:GpgDetail = @("gpg import exit $impCode", ($imp | ForEach-Object { "$_" }), "gpg verify exit $verCode", ($status | ForEach-Object { "$_" })) |
+    ForEach-Object { $_ } | Where-Object { $_ }
+  if ($verCode -ne 0) { return $false }
+  $valid = $status | ForEach-Object { "$_".Trim() } | Where-Object { $_ -match '^\[GNUPG:\] VALIDSIG ' } | ForEach-Object { ($_ -split ' ')[-1] }
+  if ($valid -notcontains $Fpr) {
+    $script:GpgDetail += "signature is good but not from the expected key $Fpr (got: $($valid -join ', '))"
+    return $false
+  }
+  return $true
 }
 
 function Get-Packer {
+  Set-Step 'checking the latest Packer version (checkpoint-api.hashicorp.com)'
   $latest = (Invoke-RestMethod 'https://checkpoint-api.hashicorp.com/v1/check/packer').current_version
   if (-not $latest) { Die 'could not read the current Packer version' }
   foreach ($p in @('packer', (Join-Path $Tools 'packer.exe'), (Join-Path $Tools 'packer'))) {
@@ -90,10 +150,11 @@ function Get-Packer {
   $arch = if ([Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq 'Arm64') { 'arm64' } else { 'amd64' }
   $base = "https://releases.hashicorp.com/packer/$latest"
   $zip = "packer_${latest}_${os}_${arch}.zip"
-  Log "downloading Packer $latest"
+  Set-Step "downloading Packer $latest from releases.hashicorp.com"
   Invoke-WebRequest "$base/$zip" -OutFile (Join-Path $Work $zip)
   Invoke-WebRequest "$base/packer_${latest}_SHA256SUMS" -OutFile (Join-Path $Work 'SHA256SUMS')
   Invoke-WebRequest "$base/packer_${latest}_SHA256SUMS.sig" -OutFile (Join-Path $Work 'SHA256SUMS.sig')
+  Set-Step 'verifying the Packer download signature and checksum'
   if (-not (Test-GpgSignature (Join-Path $Root 'keys/hashicorp.asc') $HashicorpFpr (Join-Path $Work 'SHA256SUMS.sig') (Join-Path $Work 'SHA256SUMS'))) {
     Die 'Packer SHA256SUMS signature check failed'
   }
@@ -108,17 +169,39 @@ function Get-Packer {
 }
 
 function Resolve-Base {
+  Set-Step "finding the newest Rocky image at $ImageDirUrl"
   $listing = (Invoke-WebRequest "$ImageDirUrl/").Content
   $name = [regex]::Matches($listing, 'Rocky-10-GenericCloud-LVM-10\.\d+-\d{8}\.\d+\.x86_64\.qcow2(?=")') |
     ForEach-Object Value | Sort-Object -Unique |
     Sort-Object { [int]([regex]::Match($_, '-10\.(\d+)-').Groups[1].Value) }, { [regex]::Match($_, '-(\d{8}\.\d+)\.').Groups[1].Value } |
     Select-Object -Last 1
   if (-not $name) { Die "no GenericCloud-LVM image found at $ImageDirUrl" }
+  Set-Step "downloading and verifying the signed CHECKSUM for $name"
   $sumFile = Join-Path $Work 'CHECKSUM'; $ascFile = Join-Path $Work 'CHECKSUM.asc'
-  Invoke-WebRequest "$ImageDirUrl/$name.CHECKSUM" -OutFile $sumFile
-  Invoke-WebRequest "$ImageDirUrl/$name.CHECKSUM.asc" -OutFile $ascFile
-  if (-not (Test-GpgSignature (Join-Path $Root 'keys/RPM-GPG-KEY-Rocky-10') $RockyFpr $ascFile $sumFile)) {
-    Die "CHECKSUM signature for $name did not verify against the Rocky 10 key"
+  $key = Join-Path $Root 'keys/RPM-GPG-KEY-Rocky-10'
+  $ok = $false
+  foreach ($attempt in 1, 2) {
+    Invoke-WebRequest "$ImageDirUrl/$name.CHECKSUM" -OutFile $sumFile
+    Invoke-WebRequest "$ImageDirUrl/$name.CHECKSUM.asc" -OutFile $ascFile
+    $problems = @()
+    foreach ($f in $sumFile, $ascFile) {
+      $len = (Get-Item $f).Length
+      if ($len -eq 0) { $problems += "$(Split-Path $f -Leaf) is empty" }
+      elseif ((Get-Content $f -TotalCount 1) -match '(?i)<html|<!doctype') { $problems += "$(Split-Path $f -Leaf) is an HTML page, not the expected file" }
+    }
+    if (-not (Test-Path $key) -or (Get-Item $key).Length -eq 0) { $problems += "key file missing or empty: $key" }
+    if ($problems) { $script:GpgDetail = $problems }
+    elseif (Test-GpgSignature $key $RockyFpr $ascFile $sumFile) { $ok = $true; break }
+    if ($attempt -eq 1) { Write-Host "    signature check failed, downloading again" -ForegroundColor Yellow }
+  }
+  if (-not $ok) {
+    New-Item -ItemType Directory -Force $Out | Out-Null
+    $dbg = Join-Path $Out 'checksum-failure'
+    New-Item -ItemType Directory -Force $dbg | Out-Null
+    Copy-Item $sumFile, $ascFile -Destination $dbg -Force
+    Set-Content (Join-Path $dbg 'gpg.txt') $script:GpgDetail
+    $script:GpgDetail | ForEach-Object { Write-Host "    $_" -ForegroundColor Red }
+    Die "CHECKSUM signature for $name did not verify against the Rocky 10 key. Source: $ImageDirUrl/$name.CHECKSUM(.asc). Files and gpg output saved in $dbg"
   }
   $line = Get-Content $sumFile | Where-Object { $_ -match "^SHA256 \($([regex]::Escape($name))\) = ([0-9a-f]{64})$" } | Select-Object -First 1
   if (-not $line) { Die "no SHA256 for $name in CHECKSUM" }
@@ -129,6 +212,7 @@ function Resolve-Base {
 }
 
 function New-BuildKey {
+  Set-Step "generating a throwaway SSH build key in $(Join-Path $Out '.keys')"
   $dir = Join-Path $Out '.keys'
   New-Item -ItemType Directory -Force $dir | Out-Null
   $key = Join-Path $dir 'build_ed25519'
@@ -140,6 +224,9 @@ function New-BuildKey {
 
 function Get-VarFileArgs { if ($VarFile) { @("-var-file=$((Resolve-Path $VarFile).Path)") } else { @() } }
 
+# The key-to-password mapping below must not leak into the caller's shell, or the next run
+# sees both variables set. Restored in finally.
+$SavedUser = $env:NUTANIX_USERNAME; $SavedPass = $env:NUTANIX_PASSWORD
 $Work = Join-Path ([IO.Path]::GetTempPath()) ("rocky-packer-" + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory $Work | Out-Null
 try {
@@ -164,11 +251,11 @@ try {
     }
     $common = $keyArgs + @('-var', 'cluster_name=lint', '-var', 'subnet_name=lint')
     $baseVars = @('-var', 'base_image_url=https://example.invalid/base.qcow2', '-var', "base_image_sha256=$('0' * 64)", '-var', 'rocky_minor=10.0')
-    Invoke-Native $Packer @('fmt', '-check', '-recursive', '-diff', (Join-Path $Root 'packer'))
-    Invoke-Native $Packer @('init', (Join-Path $Root 'packer/build'))
-    Invoke-Native $Packer (@('validate') + $common + $baseVars + @((Join-Path $Root 'packer/build')))
-    Invoke-Native $Packer (@('validate') + $common + $baseVars + @('-var', 'cis_level=2', (Join-Path $Root 'packer/build')))
-    Invoke-Native $Packer (@('validate') + $common + @('-var', 'image_name=lint', (Join-Path $Root 'packer/verify')))
+    Invoke-Native $Packer @('fmt', '-check', '-recursive', '-diff', (Join-Path $Root 'packer')) 'lint: packer fmt'
+    Invoke-Native $Packer @('init', (Join-Path $Root 'packer/build')) 'lint: packer init'
+    Invoke-Native $Packer (@('validate') + $common + $baseVars + @((Join-Path $Root 'packer/build'))) 'lint: validate build template (CIS level 1)'
+    Invoke-Native $Packer (@('validate') + $common + $baseVars + @('-var', 'cis_level=2', (Join-Path $Root 'packer/build'))) 'lint: validate build template (CIS level 2)'
+    Invoke-Native $Packer (@('validate') + $common + @('-var', 'image_name=lint', (Join-Path $Root 'packer/verify'))) 'lint: validate verify template'
     if ((Get-FileHash (Join-Path $Root 'packer/build/connection.pkr.hcl')).Hash -ne (Get-FileHash (Join-Path $Root 'packer/verify/connection.pkr.hcl')).Hash) {
       Die 'packer/build/connection.pkr.hcl and packer/verify/connection.pkr.hcl differ'
     }
@@ -183,10 +270,11 @@ try {
     $now = (Get-Date).ToUniversalTime()
     $date = $now.ToString('yyyyMMdd')
     $time = $now.ToString('HHmm')
-    Invoke-Native $Packer @('init', '-upgrade', (Join-Path $Root 'packer/build'))
+    Invoke-Native $Packer @('init', '-upgrade', (Join-Path $Root 'packer/build')) 'installing Packer plugins for the build template'
     Invoke-Native $Packer (@('build', '-timestamp-ui') + (Get-VarFileArgs) + $keyArgs + @(
         '-var', "output_dir=$Out", '-var', "base_image_url=$($base.Url)", '-var', "base_image_sha256=$($base.Sha)",
-        '-var', "rocky_minor=$($base.Minor)", '-var', "image_date=$date", '-var', "image_time=$time", (Join-Path $Root 'packer/build')))
+        '-var', "rocky_minor=$($base.Minor)", '-var', "image_date=$date", '-var', "image_time=$time", (Join-Path $Root 'packer/build'))) 'building the image (create builder VM, provision, CIS hardening, publish to Prism image service)'
+    Set-Step 'reading packer-manifest.json'
     $manifest = Get-Content (Join-Path $Out 'packer-manifest.json') -Raw | ConvertFrom-Json
     $imageName = $manifest.builds[-1].custom_data.image_name
     if (-not $imageName) { Die 'image name not found in packer-manifest.json' }
@@ -195,9 +283,10 @@ try {
 
   if (-not $SkipVerify) {
     Remove-Item (Join-Path $Out 'verify') -Recurse -Force -ErrorAction SilentlyContinue
-    Invoke-Native $Packer @('init', '-upgrade', (Join-Path $Root 'packer/verify'))
+    Invoke-Native $Packer @('init', '-upgrade', (Join-Path $Root 'packer/verify')) 'installing Packer plugins for the verify template'
     Invoke-Native $Packer (@('build', '-timestamp-ui') + (Get-VarFileArgs) + $keyArgs + @(
-        '-var', "output_dir=$Out", '-var', "image_name=$imageName", (Join-Path $Root 'packer/verify')))
+        '-var', "output_dir=$Out", '-var', "image_name=$imageName", (Join-Path $Root 'packer/verify'))) 'verifying the image (boot two clones from the published image and run checks)'
+    Set-Step "reading verify results from $Out\verify"
     foreach ($c in 'clone_a', 'clone_b') {
       $r = Join-Path $Out "verify/$c/result"
       if (-not (Test-Path $r) -or (Get-Content $r -Raw).Trim() -ne 'PASS') { Die "verify failed on $c, see $Out/verify/$c/checks.txt" }
@@ -211,6 +300,7 @@ try {
     Log 'verify passed: both clones PASS, machine-ids and host keys differ'
   }
 
+  Set-Step 'writing build-info.txt and SHA256SUMS'
   $info = @("image_name=$imageName", "packer=$(& $Packer version | Select-Object -First 1)")
   $info += (& $Packer plugins installed) | ForEach-Object { "plugin=$_" }
   if ($base) { $info += "base_image=$($base.Name)", "base_image_sha256=$($base.Sha)" }
@@ -223,7 +313,19 @@ try {
   Set-Content (Join-Path $Out 'SHA256SUMS') $sums
   Log "artifacts in $Out (build-info.txt, build/, verify/, SHA256SUMS)"
 }
+catch {
+  if (-not $script:Reported) {
+    $e = $_
+    Write-Host ''
+    Write-Host "ERROR: $($e.Exception.Message -replace '^ERROR: ')" -ForegroundColor Red
+    Write-Host "  while: $script:Step" -ForegroundColor Red
+    Write-Host "  at: $($e.InvocationInfo.ScriptName):$($e.InvocationInfo.ScriptLineNumber): $($e.InvocationInfo.Line.Trim())" -ForegroundColor Red
+  }
+  $script:Failed = $true
+}
 finally {
+  $env:NUTANIX_USERNAME = $SavedUser; $env:NUTANIX_PASSWORD = $SavedPass
   Remove-Item $Work -Recurse -Force -ErrorAction SilentlyContinue
   Remove-Item (Join-Path $Out '.keys') -Recurse -Force -ErrorAction SilentlyContinue
 }
+if ($script:Failed) { exit 1 }
