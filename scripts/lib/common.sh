@@ -14,9 +14,13 @@ _on_err() {
   log "FAILED rc=$rc at line $line: $cmd"
   mkdir -p "$ARTIFACT_DIR" 2>/dev/null && \
     printf '%s failed rc=%s line=%s cmd=%s\n' "$SCRIPT_NAME" "$rc" "$line" "$cmd" >> "$ARTIFACT_DIR/build-status" || true
+  # set -E runs this trap inside $(...) too, where exit leaves only the subshell: a line like
+  # echo "x=$(failing)" still succeeds and the script carries on to exit 0. Stop the script.
+  ((BASH_SUBSHELL == 0)) || kill -USR1 "$$"
   exit "$rc"
 }
 trap '_on_err "$LINENO" "$BASH_COMMAND"' ERR
+trap 'exit 1' USR1
 
 require_root() { [[ $EUID -eq 0 ]] || die "must run as root"; }
 

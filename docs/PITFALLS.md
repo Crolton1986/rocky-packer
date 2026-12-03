@@ -106,3 +106,11 @@ unmounting `/var` mid-build. It is gone after the next reboot anyway. So the scr
 everything it can, logs what `find` could not delete, and fails only if a non-directory file is
 left. Three empty directories (`/var/lib`, `/var/lib/nfs`, `/var/lib/nfs/rpc_pipefs`) stay on the
 root LV, which costs nothing.
+
+## `FAILED rc=1 at line ...` in the log, but the build carries on and publishes
+
+Cause: `common.sh` sets `set -E`, so its ERR trap also runs inside `$(...)`. There `exit` only
+leaves the subshell, and a line like `echo "kernel=$(rpm -q --last kernel | ...)"` still
+succeeds, so the script logged FAILED and then exited 0. `60-manifest.sh` hit this on Rocky 10,
+where the image has `kernel-core` but not the `kernel` meta-package. The trap now stops the
+whole script when it fires in a subshell, and the manifest records `uname -r` instead.
