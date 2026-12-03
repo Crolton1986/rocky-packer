@@ -102,6 +102,23 @@ gpg_verify() {
   [[ $(awk '$2 == "VALIDSIG" {print $NF}' <<<"$status") == "$2" ]]
 }
 
+# The templates ask for the newest Nutanix plugin ('>= floor'). An exact pin or upper bound in the
+# working tree (for example a leftover local edit) silently builds with an old plugin, and
+# plugin 1.2.0 failed VM creation where the current one works. Refuse unless told otherwise.
+check_plugin_constraint() {
+  [[ -z ${ALLOW_PLUGIN_PIN:-} ]] || return 0
+  local t v
+  for t in build verify; do
+    v=$(sed -nE 's/^[[:space:]]*version[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' "$ROOT/packer/$t/plugins.pkr.hcl" | head -1)
+    [[ -z $v || $v =~ ^\>=[[:space:]]*[0-9] ]] \
+      || die "packer/$t/plugins.pkr.hcl pins the Nutanix plugin to '$v', so builds will not use the newest release. Restore it with: git diff packer/ ; git checkout -- packer/   (set ALLOW_PLUGIN_PIN=1 to build with a pin on purpose)"
+  done
+}
+
+log_plugin_version() {
+  log "Nutanix plugin: $("$PACKER" plugins installed 2>/dev/null | grep -i nutanix | xargs -n1 basename 2>/dev/null | paste -sd, - || true)"
+}
+
 ensure_packer() {
   local latest current="" os arch zip base
   step "checking the latest Packer version (checkpoint-api.hashicorp.com)"
@@ -171,6 +188,7 @@ make_key() {
 run_build() {
   local now date time; now=$(date -u +%Y%m%d-%H%M); date=${now%-*}; time=${now#*-}
   run_packer "installing Packer plugins for the build template" init -upgrade "$ROOT/packer/build"
+  log_plugin_version
   run_packer "building the image (create builder VM, provision, CIS hardening, publish to Prism image service)" build -timestamp-ui ${var_file:+-var-file="$var_file"} "${KEY_ARGS[@]}" ${LEVEL_ARGS[@]+"${LEVEL_ARGS[@]}"} \
     -var "output_dir=$OUT" -var "base_image_url=$BASE_URL" -var "base_image_sha256=$BASE_SHA" \
     -var "rocky_minor=$ROCKY_MINOR" -var "image_date=$date" -var "image_time=$time" "$ROOT/packer/build"
@@ -183,6 +201,7 @@ run_verify() {
   local a b
   rm -rf "$OUT/verify"
   run_packer "installing Packer plugins for the verify template" init -upgrade "$ROOT/packer/verify"
+  log_plugin_version
   run_packer "verifying the image (boot two clones from the published image and run checks)" build -timestamp-ui ${var_file:+-var-file="$var_file"} "${KEY_ARGS[@]}" ${LEVEL_ARGS[@]+"${LEVEL_ARGS[@]}"} \
     -var "output_dir=$OUT" -var "image_name=$IMAGE_NAME" "$ROOT/packer/verify"
   step "reading verify results from $OUT/verify"
@@ -241,6 +260,7 @@ run_lint() {
 
 mkdir -p "$OUT"
 ensure_packer
+check_plugin_constraint
 if [[ $lint == true ]]; then run_lint; exit 0; fi
 make_key
 if [[ -n $verify_only ]]; then

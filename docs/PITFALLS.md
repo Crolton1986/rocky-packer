@@ -47,6 +47,18 @@ step checks again. With `repo_mirror_url`, mirror the `$releasever` tree, not on
 The same applies to the base image: the wrappers always take the newest dated
 GenericCloud image from the directory listing.
 
+## ACCESS_DENIED on "Creating Packer Builder virtual machine" (old plugin pin)
+
+Symptom: the build stops after a few seconds with `ACCESS_DENIED: No permission to access
+the resource`, even though the service account can view and create everything when tested
+directly against the v4 API. Cause seen: a local edit in `packer/*/plugins.pkr.hcl` pinned the
+Nutanix plugin to `= 1.2.0`. That version's VM-create failed for the account (the failing
+Prism task says `Unauthorized Op`), and the current plugin does not. The templates ask for
+`>= 1.3.1` and the wrappers run `packer init -upgrade` so builds use the newest release; the
+wrappers now stop if either file has an exact pin or upper bound (`ALLOW_PLUGIN_PIN=1`
+overrides it) and log the plugin version they installed. To see which plugin ran, look for
+`packer-plugin-nutanix_v<version>` in a `PACKER_LOG=1` log or in `output/build-info.txt`.
+
 ## Mirrors and Prism reachability
 
 Prism Central, not your build host, downloads the base qcow2. If Prism has no internet

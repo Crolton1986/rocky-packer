@@ -46,6 +46,20 @@ function Need([string]$c) { if (-not (Get-Command $c -ErrorAction SilentlyContin
 # Record what the script is doing, so a failure can say where it stopped.
 function Set-Step([string]$m) { $script:Step = $m; Write-Host "--> $m" }
 
+# The templates ask for the newest Nutanix plugin ('>= floor'). An exact pin or upper bound in the
+# working tree (for example a leftover local edit) silently builds with an old plugin, and
+# plugin 1.2.0 failed VM creation where the current one works. Refuse unless told otherwise.
+function Assert-PluginConstraint {
+  if ($env:ALLOW_PLUGIN_PIN) { return }
+  foreach ($t in 'build', 'verify') {
+    $f = Join-Path $Root "packer/$t/plugins.pkr.hcl"
+    $m = [regex]::Match((Get-Content $f -Raw), '(?m)^\s*version\s*=\s*"([^"]+)"')
+    if ($m.Success -and $m.Groups[1].Value -notmatch '^>=\s*\d') {
+      Die "packer/$t/plugins.pkr.hcl pins the Nutanix plugin to '$($m.Groups[1].Value)', so builds will not use the newest release. Restore it with: git diff packer/ ; git checkout -- packer/   (set ALLOW_PLUGIN_PIN=1 to build with a pin on purpose)"
+    }
+  }
+}
+
 # Say what failed, the last Packer step reached, the error lines, and the Nutanix
 # permission or setting that usually causes them.
 function Write-Failure([string]$What, [int]$Code, [string[]]$Lines, [string]$SavedTo) {
@@ -222,6 +236,11 @@ function New-BuildKey {
   return @('-var', "ssh_private_key_file=$key", '-var', "ssh_public_key=$((Get-Content "$key.pub" -Raw).Trim())")
 }
 
+function Write-PluginVersion {
+  $p = (& $Packer plugins installed 2>$null) | Where-Object { $_ -match 'nutanix' } | ForEach-Object { Split-Path "$_" -Leaf }
+  Log "Nutanix plugin: $(if ($p) { $p -join ', ' } else { 'not found' })"
+}
+
 function Get-VarFileArgs { if ($VarFile) { @("-var-file=$((Resolve-Path $VarFile).Path)") } else { @() } }
 
 # The key-to-password mapping below must not leak into the caller's shell, or the next run
@@ -242,6 +261,7 @@ try {
   Log "gpg: $Gpg"
   New-Item -ItemType Directory -Force $Out | Out-Null
   $Packer = Get-Packer
+  Assert-PluginConstraint
   $keyArgs = New-BuildKey
 
   if ($Lint) {
@@ -271,6 +291,7 @@ try {
     $date = $now.ToString('yyyyMMdd')
     $time = $now.ToString('HHmm')
     Invoke-Native $Packer @('init', '-upgrade', (Join-Path $Root 'packer/build')) 'installing Packer plugins for the build template'
+    Write-PluginVersion
     Invoke-Native $Packer (@('build', '-timestamp-ui') + (Get-VarFileArgs) + $keyArgs + @(
         '-var', "output_dir=$Out", '-var', "base_image_url=$($base.Url)", '-var', "base_image_sha256=$($base.Sha)",
         '-var', "rocky_minor=$($base.Minor)", '-var', "image_date=$date", '-var', "image_time=$time", (Join-Path $Root 'packer/build'))) 'building the image (create builder VM, provision, CIS hardening, publish to Prism image service)'
@@ -284,6 +305,7 @@ try {
   if (-not $SkipVerify) {
     Remove-Item (Join-Path $Out 'verify') -Recurse -Force -ErrorAction SilentlyContinue
     Invoke-Native $Packer @('init', '-upgrade', (Join-Path $Root 'packer/verify')) 'installing Packer plugins for the verify template'
+    Write-PluginVersion
     Invoke-Native $Packer (@('build', '-timestamp-ui') + (Get-VarFileArgs) + $keyArgs + @(
         '-var', "output_dir=$Out", '-var', "image_name=$imageName", (Join-Path $Root 'packer/verify'))) 'verifying the image (boot two clones from the published image and run checks)'
     Set-Step "reading verify results from $Out\verify"
