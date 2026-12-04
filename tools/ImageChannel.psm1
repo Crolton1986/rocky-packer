@@ -210,6 +210,9 @@ function Set-IcImageCategories($Conn, [string]$Id, [string[]]$Add = @(), [string
     $arr = [System.Text.Json.Nodes.JsonArray]::new()
     foreach ($c in $new) { $arr.Add([System.Text.Json.Nodes.JsonValue]::Create([string]$c)) }
     $node['categoryExtIds'] = $arr
+    # An image published from a VM disk (every Packer build) reads back with source.vmExtId,
+    # which the update schema refuses ("not allowed by the schema"). It is output only.
+    if ($node['source'] -is [System.Text.Json.Nodes.JsonObject]) { $null = $node['source'].AsObject().Remove('vmExtId') }
     $put = Invoke-IcApi $Conn PUT $path $node.ToJsonString() $r.ETag
     if ($put.Code -eq 412) { Write-IcLog $Conn "image $Id changed underneath us, retrying"; continue }
     if (-not (Test-IcOk $put)) { Write-IcLog $Conn "update image ${Id}: $(Format-IcError $put)"; return $false }

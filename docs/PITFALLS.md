@@ -153,3 +153,10 @@ The check proves the account can view clusters, subnets, images and categories a
 categories. It cannot prove Create Virtual Machine or Update Image without making one, so those
 show up in the build (with a hint) or at the first promote. The failed run clears the ready
 mark, so the next run checks again.
+
+## Promote fails with "not allowed by the schema: [\"vmExtId\"]"
+
+Tagging an image is a read-then-write of the whole image. Images Packer publishes come from the
+builder VM's disk, and Prism reads them back with `source.vmExtId`, a field its own update
+schema rejects (HTTP 400). The tools drop that field before writing. Versions before that fix
+failed every promote of a freshly built image; update and run the printed retry command.

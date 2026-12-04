@@ -225,7 +225,10 @@ set_cats() {
     [[ -n $ETAG ]] || { log "image $id: Prism sent no ETag"; return 1; }
     body=$(jq -c --arg add "$add" --arg rm "$remove" '
       .data | .categoryExtIds = (((.categoryExtIds // []) - ($rm | split(" ") | map(select(. != ""))))
-                                 + ($add | split(" ") | map(select(. != ""))) | unique)' "$BODY")
+                                 + ($add | split(" ") | map(select(. != ""))) | unique)
+      # An image published from a VM disk (every Packer build) reads back with source.vmExtId,
+      # which the update schema refuses ("not allowed by the schema"). It is output only.
+      | if (.source | type) == "object" then .source |= del(.vmExtId) else . end' "$BODY")
     if jq -e --argjson b "$body" '(.data.categoryExtIds // [] | sort) == ($b.categoryExtIds | sort)' "$BODY" >/dev/null; then
       return 0
     fi

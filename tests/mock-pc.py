@@ -123,8 +123,12 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, STATE)
         if path == "/mock/images" and method == "POST":
             # What Packer's publish step would do: a new, untagged image.
+            # Packer publishes from the builder VM's disk. Prism reports that source with a
+            # vmExtId, which its own update schema then refuses (put_image).
             img = {"extId": str(uuid.uuid4()), "name": self.body()["name"], "createTime": stamp(),
-                   "categoryExtIds": []}
+                   "categoryExtIds": [],
+                   "source": {"$objectType": "vmm.v4.content.VmDiskSource", "extId": str(uuid.uuid4()),
+                              "vmExtId": str(uuid.uuid4())}}
             STATE["images"].append(img)
             save()
             return self.reply(201, img)
@@ -195,6 +199,11 @@ class Handler(BaseHTTPRequestHandler):
             return self.error(412, "ETag mismatch (mock race)")
         if b.get("name") != img["name"] or b.get("extId", img["extId"]) != img["extId"]:
             return self.error(400, "PUT body does not match the image")
+        extra = sorted(set((b.get("source") or {}).keys()) - {"$objectType", "extId", "url",
+                                                              "shouldAllowInsecureUrl", "basicAuth", "key"})
+        if extra:
+            return self.error(400, "Field source : Object instance has properties which are not allowed by the schema: %s"
+                              % json.dumps(extra))
         if FAULTS.get("fail_put") == img["name"]:
             return self.task("FAILED")
         cats = b.get("categoryExtIds") or []
