@@ -351,16 +351,6 @@ function Assert-Ready([string]$ForStream, [switch]$Force) {
 # sees both variables set. Restored in finally.
 $SavedUser = $env:NUTANIX_USERNAME; $SavedPass = $env:NUTANIX_PASSWORD
 Import-Module (Join-Path $Root 'tools/ImageChannel.psm1') -Force
-# The distro to build (README, "Distros"): distros/<distro>.json says where its base image comes
-# from, which key signs it, its repo files and its SCAP content.
-$Distro = Get-IcVarValue $VarFile 'distro'
-if (-not $Distro) { $Distro = 'rocky10' }
-$defFile = Join-Path $Root "distros/$Distro.json"
-if ($Distro -cnotmatch '^[a-z][a-z0-9]*$' -or -not (Test-Path -LiteralPath $defFile)) {
-  $have = (Get-ChildItem (Join-Path $Root 'distros') -Filter '*.json' | ForEach-Object BaseName | Sort-Object -Culture '') -join ' '
-  throw "ERROR: distro = ""$Distro"" in the var file, but there is no distros/$Distro.json (have: $have)"
-}
-$Def = Get-Content -LiteralPath $defFile -Raw | ConvertFrom-Json -AsHashtable
 $script:ReadyHash = $null
 $script:BuiltImage = $null; $script:Verifying = $false; $script:Promoted = ''; $imageStream = ''
 $script:VerifyState = 'not run'; $script:Deleted = ''; $script:RunDir = $null; $imageName = ''
@@ -369,6 +359,17 @@ $Work = Join-Path ([IO.Path]::GetTempPath()) ("rocky-packer-" + [guid]::NewGuid(
 New-Item -ItemType Directory $Work | Out-Null
 try {
   Need 'ssh-keygen'
+  # The distro to build (README, "Distros"): distros/<distro>.json says where its base image comes
+  # from, which key signs it, its repo files and its SCAP content.
+  $Distro = Get-IcVarValue $VarFile 'distro'
+  if (-not $Distro) { $Distro = 'rocky10' }
+  $defFile = Join-Path $Root "distros/$Distro.json"
+  if ($Distro -cnotmatch '^[a-z][a-z0-9]*$' -or -not (Test-Path -LiteralPath $defFile)) {
+    $have = (Get-ChildItem (Join-Path $Root 'distros') -Filter '*.json' | ForEach-Object BaseName | Sort-Object -Culture '') -join ' '
+    Die "distro = ""$Distro"" in the var file, but there is no distros/$Distro.json (have: $have)"
+  }
+  $Def = Get-Content -LiteralPath $defFile -Raw | ConvertFrom-Json -AsHashtable
+
   # Service accounts authenticate with an API key. The Nutanix plugin takes it as the
   # password with the fixed username X-ntnx-api-key.
   if ($env:NUTANIX_API_KEY) {
