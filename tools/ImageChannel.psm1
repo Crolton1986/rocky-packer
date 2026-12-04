@@ -24,8 +24,9 @@ function Test-IcStream([string]$Stream) {
   }
 }
 
-# Read NAME = "x" or NAME = x from a Packer var file.
-function Get-IcVarValue([string]$VarFile, [string]$Name) {
+# Read NAME = "x" or NAME = x from Packer var file(s); with several, the last one setting it wins.
+function Get-IcVarValue([string[]]$VarFile, [string]$Name) {
+  $VarFile = @($VarFile | Where-Object { $_ })
   if (-not $VarFile) { return $null }
   $hit = Select-String -LiteralPath $VarFile -Pattern "^\s*$Name\s*=\s*`"?([^`"#\s]+)`"?" | Select-Object -Last 1
   if ($hit) { $hit.Matches[0].Groups[1].Value } else { $null }
@@ -39,9 +40,9 @@ function Get-IcVarValue([string]$VarFile, [string]$Name) {
 #>
 function New-IcConnection {
   [CmdletBinding()]
-  param([string]$VarFile, [string]$Endpoint, [int]$Port, [string]$ApiKey, [string]$Username,
+  param([string[]]$VarFile, [string]$Endpoint, [int]$Port, [string]$ApiKey, [string]$Username,
         [string]$Password, [string]$ApiBase, [scriptblock]$Log)
-  if ($VarFile -and -not (Test-Path -LiteralPath $VarFile)) { Stop-Ic "cannot read var file $VarFile" }
+  foreach ($f in @($VarFile | Where-Object { $_ })) { if (-not (Test-Path -LiteralPath $f)) { Stop-Ic "cannot read var file $f" } }
   if (-not $ApiBase) { $ApiBase = $env:NUTANIX_API_BASE }
   $insecure = (Get-IcVarValue $VarFile 'nutanix_insecure') -eq 'true'
   if ($ApiBase) { $base = $ApiBase.TrimEnd('/') }
@@ -350,12 +351,12 @@ function Get-IcNoAnswer([string]$Text) {
 #>
 function Test-IcReady {
   [CmdletBinding()]
-  param([string]$VarFile, [string[]]$Streams = @(), [string]$ApiKey, [string]$Username, [string]$Password, [string]$ApiBase)
+  param([string[]]$VarFile, [string[]]$Streams = @(), [string]$ApiKey, [string]$Username, [string]$Password, [string]$ApiBase)
   $res = [System.Collections.Generic.List[object]]::new()
   $add = { param($st, $n, $d) $res.Add([pscustomobject]@{ status = $st; name = $n; detail = $d }) }
   $done = { [pscustomobject]@{ Ready = -not @($res | Where-Object status -eq 'fail'); Results = $res.ToArray() } }
   foreach ($s in $Streams) { Test-IcStream $s }
-  if ($VarFile -and -not (Test-Path -LiteralPath $VarFile)) { & $add fail settings "cannot read var file $VarFile"; return (& $done) }
+  foreach ($f in @($VarFile | Where-Object { $_ })) { if (-not (Test-Path -LiteralPath $f)) { & $add fail settings "cannot read var file $f"; return (& $done) } }
   $cluster = Get-IcVarValue $VarFile 'cluster_name'; $subnet = Get-IcVarValue $VarFile 'subnet_name'
   $connArgs = @{ VarFile = $VarFile }
   foreach ($k in 'ApiKey', 'Username', 'Password', 'ApiBase') { if ($PSBoundParameters.ContainsKey($k)) { $connArgs[$k] = $PSBoundParameters[$k] } }
@@ -431,5 +432,32 @@ function Test-IcReady {
   & $done
 }
 
+# Ready mark (README, "Ready to build"): $OutDir/.ready/<hash>.json, written after a passing
+# check. The hash covers endpoint, cluster, subnet and credentials, computed exactly as
+# build.sh's ready_hash does, so build.sh, build.ps1 and the UI share one mark.
+function Get-IcReadyHash {
+  param([string[]]$VarFile, [string]$Username = $env:NUTANIX_USERNAME, [string]$Password = $env:NUTANIX_PASSWORD)
+  $sb = [Text.StringBuilder]::new()
+  foreach ($k in 'nutanix_endpoint', 'nutanix_port', 'nutanix_insecure', 'cluster_name', 'subnet_name') { [void]$sb.Append("$k=$(Get-IcVarValue $VarFile $k)`n") }
+  [void]$sb.Append("endpoint=$env:NUTANIX_ENDPOINT`nbase=$env:NUTANIX_API_BASE`ncred=${Username}:$Password`n")
+  $bytes = [Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($sb.ToString()))
+  ([Convert]::ToHexString($bytes).ToLower()).Substring(0, 32)
+}
+function Get-IcReadyMark([string]$OutDir, [string]$Hash) {
+  $f = Join-Path $OutDir ".ready/$Hash.json"
+  if (Test-Path -LiteralPath $f) { try { return (Get-Content -LiteralPath $f -Raw | ConvertFrom-Json) } catch { } }
+  $null
+}
+function Save-IcReadyMark([string]$OutDir, [string]$Hash, [string[]]$Streams, $Results, [string]$Prism) {
+  $dir = Join-Path $OutDir '.ready'
+  New-Item -ItemType Directory -Force $dir | Out-Null
+  [ordered]@{ checked = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ'); prism = "$Prism"; streams = @($Streams); results = @($Results) } |
+    ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $dir "$Hash.json")
+}
+function Remove-IcReadyMark([string]$OutDir, [string]$Hash) {
+  Remove-Item -LiteralPath (Join-Path $OutDir ".ready/$Hash.json") -Force -ErrorAction SilentlyContinue
+}
+
 Export-ModuleMember -Function Test-IcStream, Get-IcVarValue, New-IcConnection, Initialize-IcStream, Get-IcLatest,
-  Get-IcStreamImages, Get-IcStreams, Invoke-IcPromote, Invoke-IcRollback, Remove-IcImage, Test-IcReady
+  Get-IcStreamImages, Get-IcStreams, Invoke-IcPromote, Invoke-IcRollback, Remove-IcImage, Test-IcReady,
+  Get-IcReadyHash, Get-IcReadyMark, Save-IcReadyMark, Remove-IcReadyMark

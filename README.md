@@ -165,6 +165,26 @@ settings file while testing, or better, trust its CA on your machine.
 This downloads Packer and the Nutanix plugin and validates the templates without touching
 Prism. If it passes, your tools are in order.
 
+### Ready to build
+
+```bash
+./build.sh -var-file site.pkrvars.hcl --check
+```
+
+```powershell
+./build.ps1 -VarFile .\site.pkrvars.hcl -Check
+```
+
+A few seconds against Prism Central: it is reachable, the credentials work, the v4 APIs answer,
+the cluster and subnet in your settings file each exist exactly once, and the image's tag
+categories exist (created if missing). Every `fail` line says what to fix.
+
+You don't have to run it: the first build on a Prism Central runs it, and stops before Packer
+starts if anything fails. A passing check is remembered in `output/.ready/`, so later builds
+skip it and print `Prism Central ready (checked <date>)`. It runs again when you change the
+endpoint, cluster, subnet or credentials, after any failed run, and whenever you pass
+`--check`.
+
 ### 5. Build
 
 ```bash
@@ -193,7 +213,14 @@ Other modes:
 | `--no-promote` | `-NoPromote` | Build and verify, but don't tag the image latest |
 | `--keep-failed` | `-KeepFailed` | Keep an image that fails verify, for troubleshooting |
 | `--rollback <stream>` | `-Rollback <stream>` | Move the latest tag back one image (needs the var file) |
+| `--check` | `-Check` | Is this Prism Central ready? ([Ready to build](#ready-to-build)) |
 | `--lint` | `-Lint` | Format and validation checks only |
+
+You can split the settings file in two, the Prism Central part (endpoint, cluster, subnet,
+mirror, NTP) and the image part (stream, CIS level, sizes, disk layout), and pass both:
+`-var-file env.pkrvars.hcl -var-file setup.pkrvars.hcl` (Windows:
+`-VarFile .\env.pkrvars.hcl, .\setup.pkrvars.hcl`). A value in the later file wins. The
+[local web UI](#local-web-ui) keeps them this way.
 
 ### Output
 

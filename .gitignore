@@ -27,3 +27,4 @@ crash.log
 *.tfstate
 *.tfstate.*
 .terraform/
+__pycache__/

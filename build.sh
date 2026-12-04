@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 # Build, publish and verify the Rocky Linux 10 CIS image on Nutanix AHV.
 #
-#   ./build.sh [-var-file FILE] [--skip-verify] [--verify-only IMAGE_NAME] [--no-promote] [--keep-failed]
+#   ./build.sh [-var-file FILE]... [--skip-verify] [--verify-only IMAGE_NAME] [--no-promote] [--keep-failed]
+#   ./build.sh -var-file FILE --check   # is this Prism Central ready? (also runs before a build)
 #   CIS_LEVEL=2 ./build.sh ...   # overrides cis_level from the var file
 #   ./build.sh --lint      # fmt, validate, shellcheck and tests only; no Nutanix access needed
 #   ./build.sh -var-file FILE --rollback STREAM   # move STREAM-latest back one image
 #   --run-id ID: name of this run's history folder, output/runs/ID (default: UTC timestamp)
+#   -var-file may be given twice, an environment file and an image setup file; the later wins.
 #
 # After verify passes the image is promoted: tagged STREAM-latest (README, "Image channels").
 # Needs: bash, curl, gpg, jq, ssh-keygen, unzip, sha256sum. Credentials come from the
@@ -29,11 +31,12 @@ step() { STEP=$*; printf -- '--> %s\n' "$*" >&2; }
 trap 'printf "ERROR: line %s: %s (exit %s)\n       while: %s\n" "$LINENO" "$BASH_COMMAND" "$?" "$STEP" >&2' ERR
 need() { command -v "$1" >/dev/null || die "$1 is required"; }
 
-var_file=""; skip_verify=false; verify_only=""; lint=false; promote=true; keep_failed=false
+var_files=(); check_only=false; skip_verify=false; verify_only=""; lint=false; promote=true; keep_failed=false
 stream_arg=""; rollback=""; run_id=""
 while [[ $# -gt 0 ]]; do
   case $1 in
-    -var-file|--var-file) var_file=$(cd "$(dirname "$2")" && pwd)/$(basename "$2"); shift 2 ;;
+    -var-file|--var-file) [[ -f ${2:-} ]] || die "var file not found: ${2:-}"
+                          var_files+=("$(cd "$(dirname "$2")" && pwd)/$(basename "$2")"); shift 2 ;;
     --skip-verify) skip_verify=true; shift ;;
     --verify-only) verify_only=$2; shift 2 ;;
     --lint) lint=true; shift ;;
@@ -42,7 +45,8 @@ while [[ $# -gt 0 ]]; do
     --stream) stream_arg=$2; shift 2 ;;
     --rollback) rollback=$2; shift 2 ;;
     --run-id) run_id=$2; shift 2 ;;
-    -h|--help) sed -n '2,12p' "$0"; exit 0 ;;
+    --check) check_only=true; shift ;;
+    -h|--help) sed -n '2,15p' "$0"; exit 0 ;;
     *) die "unknown argument $1" ;;
   esac
 done
@@ -57,10 +61,60 @@ if [[ -n ${NUTANIX_API_KEY:-} ]]; then
 fi
 
 WORK=$(mktemp -d)
+# Packer gets each var file; the scripts and tools read one merged copy (last value wins).
+var_file=""; VAR_ARGS=()
+if [[ ${#var_files[@]} -gt 0 ]]; then
+  var_file=$WORK/vars.pkrvars.hcl
+  for f in "${var_files[@]}"; do VAR_ARGS+=(-var-file="$f"); cat "$f"; echo; done > "$var_file"
+fi
+# For messages a person copies: the var file option(s) as they were given.
+VAR_HINT=$(for f in ${var_files[@]+"${var_files[@]}"}; do printf -- '--var-file %s ' "$f"; done)
+READY_MARK=""
 BUILT_IMAGE=""; VERIFYING=false; PROMOTED=""; VERIFY_STATE="not run"; DELETED=""
 RUN_DIR=""; STARTED=$(date -u +%Y-%m-%dT%H:%M:%SZ); IMAGE_STREAM=""; IMAGE_NAME=""
 # channel ARGS...: run tools/image-channel.sh against the same Prism Central as Packer.
 channel() { "$CHANNEL" ${var_file:+--var-file "$var_file"} "$@"; }
+
+# Readiness of this Prism Central (README, "Ready to build"): checked once, then remembered in
+# $OUT/.ready/<hash>.json. The hash covers the endpoint, cluster, subnet and credentials, so
+# changing any of them checks again; so does --check, and any failed run after the check.
+ready_hash() {
+  local k
+  { for k in nutanix_endpoint nutanix_port nutanix_insecure cluster_name subnet_name; do
+      printf '%s=%s\n' "$k" "$([[ -z $var_file ]] || sed -nE "s/^[[:space:]]*${k}[[:space:]]*=[[:space:]]*\"?([^\"#[:space:]]+)\"?.*/\1/p" "$var_file" | tail -1)"
+    done
+    printf 'endpoint=%s\nbase=%s\ncred=%s:%s\n' "${NUTANIX_ENDPOINT:-}" "${NUTANIX_API_BASE:-}" "${NUTANIX_USERNAME:-}" "${NUTANIX_PASSWORD:-}"
+  } | sha256sum | cut -c1-32
+}
+# ensure_ready STREAM [force]: use the ready mark, or run the check and write one.
+ensure_ready() {
+  local stream=$1 force=${2:-} mark
+  mark=$OUT/.ready/$(ready_hash).json
+  if [[ -z $force && -f $mark ]]; then
+    if jq -e --arg s "$stream" '.streams | index($s)' "$mark" >/dev/null; then
+      log "Prism Central ready (checked $(jq -r .checked "$mark"); ./build.sh --check to check again)"
+    else
+      step "creating the categories for stream $stream"
+      channel ensure "$stream" || die "could not create the categories for $stream (the account needs Create Category)"
+      jq --arg s "$stream" '.streams += [$s]' "$mark" > "$mark.tmp" && mv "$mark.tmp" "$mark"
+    fi
+    READY_MARK=$mark
+    return 0
+  fi
+  step "checking Prism Central is ready to build on"
+  mkdir -p "$OUT/.ready"
+  rm -f "$mark"
+  local rc=0
+  channel check --json "$stream" > "$WORK/check.json" || rc=$?
+  jq -e 'type == "array"' "$WORK/check.json" >/dev/null 2>&1 || die "the readiness check did not run (see above)"
+  jq -r '.[] | "  \(.status | . + (" " * (5 - length)))  \(.name | . + (" " * (12 - length)))  \(.detail)"' "$WORK/check.json" >&2
+  [[ $rc -eq 0 ]] || die "Prism Central is not ready to build on: fix the fail lines above, then run again (./build.sh ${VAR_HINT}--check checks without building)"
+  jq --arg t "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg s "$stream" \
+    --arg p "$( [[ -z $var_file ]] || sed -nE 's/^[[:space:]]*nutanix_endpoint[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' "$var_file" | tail -1)" \
+    '{checked: $t, prism: $p, streams: [$s], results: .}' "$WORK/check.json" > "$mark"
+  READY_MARK=$mark
+  log "Prism Central ready; remembered in $mark"
+}
 # A build that published an image and then failed verify (or was stopped during it) deletes
 # that image, so only verified images stay in Prism. --keep-failed keeps it for debugging.
 on_exit() {
@@ -75,6 +129,8 @@ on_exit() {
       DELETED=failed; log "could not delete $BUILT_IMAGE; remove it in Prism (Images) or with: tools/image-channel.sh delete $BUILT_IMAGE"
     fi
   fi
+  # A failed run checks again next time: something about Prism may have changed.
+  [[ $rc -eq 0 || -z $READY_MARK ]] || rm -f "$READY_MARK"
   [[ -z $RUN_DIR ]] || write_run_record "$rc"
   rm -rf "$WORK" "$OUT/.keys"
   exit "$rc"
@@ -267,7 +323,7 @@ run_build() {
   run_packer "installing Packer plugins for the build template" init -upgrade "$ROOT/packer/build"
   log_plugin_version
   rm -rf "$OUT/build"
-  run_packer "building the image (create builder VM, provision, CIS hardening, publish to Prism image service)" build -timestamp-ui ${var_file:+-var-file="$var_file"} "${KEY_ARGS[@]}" ${LEVEL_ARGS[@]+"${LEVEL_ARGS[@]}"} \
+  run_packer "building the image (create builder VM, provision, CIS hardening, publish to Prism image service)" build -timestamp-ui ${VAR_ARGS[@]+"${VAR_ARGS[@]}"} "${KEY_ARGS[@]}" ${LEVEL_ARGS[@]+"${LEVEL_ARGS[@]}"} \
     -var "output_dir=$OUT" -var "base_image_url=$BASE_URL" -var "base_image_sha256=$BASE_SHA" \
     -var "rocky_minor=$ROCKY_MINOR" -var "image_date=$date" -var "image_time=$time" "$ROOT/packer/build"
   IMAGE_NAME=$(grep -oE '"image_name": *"[^"]+"' "$OUT/packer-manifest.json" | tail -1 | cut -d'"' -f4)
@@ -296,7 +352,7 @@ run_promote() {
   if ! channel promote "$IMAGE_STREAM" "$IMAGE_NAME"; then
     PROMOTED=failed
     write_info
-    die "verify passed but promotion failed (see above). $IMAGE_NAME stays in Prism. Retry with: tools/image-channel.sh ${var_file:+--var-file $var_file }promote $IMAGE_STREAM $IMAGE_NAME"
+    die "verify passed but promotion failed (see above). $IMAGE_NAME stays in Prism. Retry with: tools/image-channel.sh ${VAR_HINT}promote $IMAGE_STREAM $IMAGE_NAME"
   fi
   PROMOTED=yes
 }
@@ -307,7 +363,7 @@ run_verify() {
   rm -rf "$OUT/verify"
   run_packer "installing Packer plugins for the verify template" init -upgrade "$ROOT/packer/verify"
   log_plugin_version
-  run_packer "verifying the image (boot two clones from the published image and run checks)" build -timestamp-ui ${var_file:+-var-file="$var_file"} "${KEY_ARGS[@]}" ${LEVEL_ARGS[@]+"${LEVEL_ARGS[@]}"} \
+  run_packer "verifying the image (boot two clones from the published image and run checks)" build -timestamp-ui ${VAR_ARGS[@]+"${VAR_ARGS[@]}"} "${KEY_ARGS[@]}" ${LEVEL_ARGS[@]+"${LEVEL_ARGS[@]}"} \
     -var "output_dir=$OUT" -var "image_name=$IMAGE_NAME" "$ROOT/packer/verify"
   step "reading verify results from $OUT/verify"
   for c in clone_a clone_b; do
@@ -387,7 +443,9 @@ if [[ -n $rollback ]]; then
   exit 0
 fi
 mkdir -p "$OUT"
+if [[ $check_only == true ]]; then ensure_ready "$(default_stream)" force; exit 0; fi
 [[ $lint == true ]] || start_run
+[[ $lint == true ]] || ensure_ready "$(default_stream)"
 ensure_packer
 check_plugin_constraint
 check_line_endings

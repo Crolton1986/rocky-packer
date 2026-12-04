@@ -2,13 +2,15 @@
 # Stand-in for packer in tests/wrapper.test.sh and tests/ui.test.sh. `version` answers
 # $FAKE_PACKER_VERSION; `build` of packer/build publishes an untagged image to the mock Prism
 # Central and writes the manifest; `build` of packer/verify writes clone results
-# (FAKE_VERIFY=PASS|FAIL). FAKE_LAST names a file that gets the last image name.
+# (FAKE_VERIFY=PASS|FAIL). FAKE_LAST names a file that gets the last image name; FAKE_ARGS,
+# if set, a file that gets each build's arguments, one per line.
 case $1 in
   version) echo "Packer v$FAKE_PACKER_VERSION"; exit 0 ;;
   plugins) echo "/fake/github.com/nutanix-cloud-native/nutanix/packer-plugin-nutanix_v9.9.9_x5.0_linux_amd64"; exit 0 ;;
   build) ;;
   *) exit 0 ;;
 esac
+[[ -z ${FAKE_ARGS:-} ]] || printf '%s\n' "$@" > "$FAKE_ARGS"
 out=""
 for a in "$@"; do case $a in output_dir=*) out=${a#output_dir=} ;; esac; done
 tmpl=${!#}

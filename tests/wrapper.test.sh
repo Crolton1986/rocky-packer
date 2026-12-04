@@ -18,21 +18,29 @@ latest=$(curl -fsS https://checkpoint-api.hashicorp.com/v1/check/packer | jq -r 
 mkdir -p "$WORK/bin"
 cp "$ROOT/tests/fake-packer" "$WORK/bin/packer"
 chmod +x "$WORK/bin/packer"
-export PATH="$WORK/bin:$PATH" FAKE_PACKER_VERSION=$latest FAKE_LAST=$WORK/last OUTPUT_DIR=$WORK/output
+export PATH="$WORK/bin:$PATH" FAKE_PACKER_VERSION=$latest FAKE_LAST=$WORK/last OUTPUT_DIR=$WORK/output FAKE_ARGS=$WORK/packer-args
 cat > "$WORK/site.pkrvars.hcl" <<'EOF'
 nutanix_endpoint = "pc.example.invalid"
 cluster_name     = "cluster-01"
 subnet_name      = "build-subnet"
 EOF
+sed 's/cluster-01/cluster-99/' "$WORK/site.pkrvars.hcl" > "$WORK/badcluster.pkrvars.hcl"
+# The same site split in two: an environment file and an image setup file.
+grep -v cluster_name "$WORK/site.pkrvars.hcl" > "$WORK/env.pkrvars.hcl"
+printf 'cluster_name = "cluster-01"\ncis_level = 1\nimage_stream = "rocky10-cis-l{level}"\n' > "$WORK/setup.pkrvars.hcl"
 last() { cat "$FAKE_LAST"; }
+said() { cat "$WORK/out" "$WORK/err" | grep -c -- "$1" || true; }
+marks() { find "$OUTPUT_DIR/.ready" -name '*.json' 2>/dev/null | wc -l | tr -d ' '; }
 
 run_suite() {
   local kind=$1; shift
-  local -a w=("$@") vf nopromote keepfailed rollback runid
+  local -a w=("$@") vf nopromote keepfailed rollback runid check badvf twovf
   if [[ $kind == bash ]]; then
     vf=(-var-file "$WORK/site.pkrvars.hcl"); nopromote=(--no-promote); keepfailed=(--keep-failed); rollback=(--rollback); runid=(--run-id)
+    check=(--check); badvf=(-var-file "$WORK/badcluster.pkrvars.hcl"); twovf=(-var-file "$WORK/env.pkrvars.hcl" -var-file "$WORK/setup.pkrvars.hcl")
   else
     vf=(-VarFile "$WORK/site.pkrvars.hcl"); nopromote=(-NoPromote); keepfailed=(-KeepFailed); rollback=(-Rollback); runid=(-RunId)
+    check=(-Check); badvf=(-VarFile "$WORK/badcluster.pkrvars.hcl"); twovf=(-VarFile "$WORK/env.pkrvars.hcl,$WORK/setup.pkrvars.hcl")
   fi
   rm -rf "$OUTPUT_DIR"
   rec() { sed -n "s/^$2=//p" "$OUTPUT_DIR/runs/$1/run.txt" 2>/dev/null | paste -sd' ' -; }
@@ -41,6 +49,7 @@ run_suite() {
   t "build, verify, promote" 0 "${w[@]}" "${vf[@]}" "${runid[@]}" run-ok
   local first; first=$(last)
   is "first image latest" latest "$(state "$first")"
+  is "readiness checked before the build, mark written" "1 1" "$(said 'checking Prism Central is ready') $(marks)"
   is "build-info says promoted" "promoted=yes" "$(grep '^promoted=' "$OUTPUT_DIR/build-info.txt")"
   is "build-info names the stream" "image_stream=$S" "$(grep '^image_stream=' "$OUTPUT_DIR/build-info.txt")"
   is "run record" "passed passed yes pc.example.invalid $first" \
@@ -51,13 +60,16 @@ run_suite() {
   t "second build replaces latest" 0 "${w[@]}" "${vf[@]}"
   local second; second=$(last)
   is "second image latest, first verified" "latest verified 1" "$(state "$second") $(state "$first") $(latest_count)"
+  is "second build uses the mark, no new check" "1 0" "$(said 'Prism Central ready (checked') $(said 'checking Prism Central is ready')"
 
   FAKE_VERIFY=FAIL t "verify failure fails the build" 1 "${w[@]}" "${vf[@]}" "${runid[@]}" run-bad
   is "failed image deleted" "" "$(state "$(last)")"
   is "run record of the failure" "failed failed yes" "$(rec run-bad result) $(rec run-bad verify) $(rec run-bad deleted)"
   is "second image still sole latest" "latest 1" "$(state "$second") $(latest_count)"
+  is "failed run clears the mark" 0 "$(marks)"
 
   FAKE_VERIFY=FAIL t "verify failure with keep-failed" 1 "${w[@]}" "${vf[@]}" "${keepfailed[@]}"
+  is "next run checks again" 1 "$(said 'checking Prism Central is ready')"
   is "failed image kept, untagged" none "$(state "$(last)")"
 
   t "no-promote" 0 "${w[@]}" "${vf[@]}" "${nopromote[@]}"
@@ -76,6 +88,21 @@ run_suite() {
 
   t "rollback" 0 "${w[@]}" "${vf[@]}" "${rollback[@]}" "$S"
   is "second revoked, first latest again" "revoked latest 1" "$(state "$second") $(state "$first") $(latest_count)"
+
+  t "check alone" 0 "${w[@]}" "${vf[@]}" "${check[@]}"
+  is "check lists cluster and subnet, writes the mark" "1 1 1" "$(said 'cluster-01 found') $(said 'build-subnet found') $(marks)"
+  local before; before=$(last)
+  t "changed var file (unknown cluster) checks again and stops" 1 "${w[@]}" "${badvf[@]}"
+  is "says which cluster, before packer ran" "1 $before" "$(said "no cluster named 'cluster-99'") $(last)"
+  rm -rf "$OUTPUT_DIR/.ready"
+  fault '{"auth": 401}'
+  t "bad key: build refused" 1 "${w[@]}" "${vf[@]}"
+  is "says not ready, no image built" "1 1 $before" "$(said 'not ready to build on') $(said 'rejected the API key') $(last)"
+  fault '{}'
+  t "environment file plus image setup file" 0 "${w[@]}" "${twovf[@]}"
+  is "both files reach Packer" "latest 1" "$(state "$(last)") $(grep -c 'setup.pkrvars.hcl' "$WORK/packer-args" || true)"
+  t "split files share the site file's ready mark" 0 "${w[@]}" "${vf[@]}" "${nopromote[@]}"
+  is "no new check" "1 0" "$(said 'Prism Central ready (checked') $(said 'checking Prism Central is ready')"
   stop_mock
 }
 

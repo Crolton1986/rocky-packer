@@ -17,12 +17,14 @@
 #>
 #Requires -Version 7.3
 param(
-  [string]$VarFile,
+  [string[]]$VarFile,
   [switch]$Force,
   [Parameter(Position = 0)][string]$Command,
   [Parameter(Position = 1, ValueFromRemainingArguments)][string[]]$Rest
 )
 $ErrorActionPreference = 'Stop'
+# pwsh -File passes '-VarFile a,b' as one string; split it so both spellings work.
+$VarFile = @($VarFile | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
 Import-Module (Join-Path $PSScriptRoot 'ImageChannel.psm1') -Force
 
 function Show-Usage { Get-Help $PSCommandPath -Full | Out-String | Write-Host; exit 64 }

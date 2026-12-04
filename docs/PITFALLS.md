@@ -139,3 +139,17 @@ if a promotion or rollback was interrupted. Retry after a minute. If it persists
 promotion that was in progress (`promote <stream> <image>`, or `--rollback <stream>`); it
 finishes where it stopped. Don't fix it by hand in Prism unless you know which image should
 win.
+
+## Readiness check: `N subnets are named 'x'`
+
+Prism allows two subnets with the same name. Packer picks one of them, which may not be the one
+with DHCP, and the build fails much later with `Timeout waiting for SSH`. The readiness check
+(`--check`) counts subnets with your `subnet_name` on your `cluster_name` and fails on more
+than one. Rename one in Prism. The same name on two different clusters is fine.
+
+## Readiness check passed but the build fails on permissions
+
+The check proves the account can view clusters, subnets, images and categories and create
+categories. It cannot prove Create Virtual Machine or Update Image without making one, so those
+show up in the build (with a hint) or at the first promote. The failed run clears the ready
+mark, so the next run checks again.

@@ -16,6 +16,10 @@
 .EXAMPLE
   ./build.ps1 -VarFile .\site.pkrvars.hcl
 .EXAMPLE
+  ./build.ps1 -VarFile .\env.pkrvars.hcl, .\setup.pkrvars.hcl   # environment file, then image setup
+.EXAMPLE
+  ./build.ps1 -VarFile .\site.pkrvars.hcl -Check   # is this Prism Central ready? (also runs before a build)
+.EXAMPLE
   ./build.ps1 -Lint    # fmt and validate only, no Nutanix access needed
 .EXAMPLE
   ./build.ps1 -VarFile .\site.pkrvars.hcl -Rollback rocky10-cis-l1   # move <stream>-latest back one image
@@ -27,7 +31,8 @@
 #Requires -Version 7.3
 [CmdletBinding()]
 param(
-  [string]$VarFile,
+  [string[]]$VarFile,  # one or more; later files win (an environment file, then an image setup file)
+  [switch]$Check,
   [switch]$SkipVerify,
   [switch]$Lint,
   [string]$VerifyOnly,
@@ -38,6 +43,8 @@ param(
   [string]$RunId       # name of this run's history folder, output/runs/<RunId> (default: UTC timestamp)
 )
 $ErrorActionPreference = 'Stop'
+# pwsh -File passes '-VarFile a,b' as one string; split it so both spellings work.
+$VarFile = @($VarFile | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
 Set-StrictMode -Version Latest
 
 $Root = $PSScriptRoot
@@ -279,12 +286,42 @@ function Get-DefaultStream {
   $s.Replace('{level}', $(if ($level) { $level } else { '1' }))
 }
 
-function Get-VarFileArgs { if ($VarFile) { @("-var-file=$((Resolve-Path $VarFile).Path)") } else { @() } }
+function Get-VarFileArgs { @($VarFile | Where-Object { $_ } | ForEach-Object { "-var-file=$((Resolve-Path $_).Path)" }) }
+
+# Readiness of this Prism Central (README, "Ready to build"): checked once, then remembered in
+# $Out/.ready/<hash>.json (shared with build.sh and the UI). Changing the endpoint, cluster,
+# subnet or credentials checks again; so does -Check, and any failed run after the check.
+function Assert-Ready([string]$ForStream, [switch]$Force) {
+  $hash = Get-IcReadyHash -VarFile $VarFile
+  $mark = Get-IcReadyMark $Out $hash
+  if (-not $Force -and $mark) {
+    if (@($mark.streams) -contains $ForStream) { Log "Prism Central ready (checked $($mark.checked); ./build.ps1 -Check to check again)" }
+    else {
+      Set-Step "creating the categories for stream $ForStream"
+      Initialize-IcStream -Conn (New-IcConnection -VarFile $VarFile) -Stream $ForStream
+      Save-IcReadyMark $Out $hash (@($mark.streams) + $ForStream) $mark.results $mark.prism
+    }
+    $script:ReadyHash = $hash
+    return
+  }
+  Set-Step 'checking Prism Central is ready to build on'
+  Remove-IcReadyMark $Out $hash
+  $r = Test-IcReady -VarFile $VarFile -Streams $ForStream
+  $r.Results | ForEach-Object { Write-Host ('  {0,-5}  {1,-12}  {2}' -f $_.status, $_.name, $_.detail) -ForegroundColor $(if ($_.status -eq 'fail') { 'Red' } else { 'Gray' }) }
+  if (-not $r.Ready) {
+    $vf = (@($VarFile | Where-Object { $_ } | ForEach-Object { "-VarFile $_ " }) -join '')
+    Die "Prism Central is not ready to build on: fix the fail lines above, then run again (./build.ps1 ${vf}-Check checks without building)"
+  }
+  Save-IcReadyMark $Out $hash @($ForStream) $r.Results (Get-IcVarValue $VarFile 'nutanix_endpoint')
+  $script:ReadyHash = $hash
+  Log "Prism Central ready; remembered in $(Join-Path $Out ".ready/$hash.json")"
+}
 
 # The key-to-password mapping below must not leak into the caller's shell, or the next run
 # sees both variables set. Restored in finally.
 $SavedUser = $env:NUTANIX_USERNAME; $SavedPass = $env:NUTANIX_PASSWORD
 Import-Module (Join-Path $Root 'tools/ImageChannel.psm1') -Force
+$script:ReadyHash = $null
 $script:BuiltImage = $null; $script:Verifying = $false; $script:Promoted = ''; $imageStream = ''
 $script:VerifyState = 'not run'; $script:Deleted = ''; $script:RunDir = $null; $imageName = ''
 $script:Started = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
@@ -304,6 +341,11 @@ try {
     $null = Invoke-IcRollback -Conn (New-IcConnection -VarFile $VarFile) -Stream $Rollback
     return
   }
+  if ($Check) {
+    New-Item -ItemType Directory -Force $Out | Out-Null
+    Assert-Ready (Get-DefaultStream) -Force
+    return
+  }
   # History for people and the local UI: output/runs/<id>/ keeps build.log (everything this run
   # printed), run.txt (one key=value per line) and copies of build-info and verify results.
   if (-not $Lint) {
@@ -314,6 +356,7 @@ try {
     $null = Start-Transcript -LiteralPath (Join-Path $script:RunDir 'build.log') -Append -UseMinimalHeader
     Log "run $RunId, history in $script:RunDir"
   }
+  if (-not $Lint) { New-Item -ItemType Directory -Force $Out | Out-Null; Assert-Ready (Get-DefaultStream) }
   $Gpg = Find-Gpg
   Log "gpg: $Gpg"
   New-Item -ItemType Directory -Force $Out | Out-Null
@@ -391,7 +434,7 @@ try {
       try { Invoke-IcPromote -Conn (New-IcConnection -VarFile $VarFile) -Stream $imageStream -Name $imageName }
       catch {
         $script:Promoted = 'failed'
-        $vf = if ($VarFile) { "-VarFile $VarFile " } else { '' }
+        $vf = (@($VarFile | Where-Object { $_ } | ForEach-Object { "-VarFile $_ " }) -join '')
         Die "verify passed but promotion failed: $($_.Exception.Message). $imageName stays in Prism. Retry with: ./tools/ImageChannel.ps1 ${vf}promote $imageStream $imageName"
       }
       $script:Promoted = 'yes'
@@ -434,6 +477,9 @@ finally {
       catch { $script:Deleted = 'failed'; Log "could not delete $($script:BuiltImage): $($_.Exception.Message). Remove it in Prism (Images) or with: ./tools/ImageChannel.ps1 delete $script:BuiltImage" }
     }
   }
+  # A failed run checks again next time: something about Prism may have changed.
+  $runOk = -not $script:Failed -and $script:VerifyState -ne 'failed' -and $script:Promoted -ne 'failed'
+  if (-not $runOk -and $script:ReadyHash) { Remove-IcReadyMark $Out $script:ReadyHash }
   if ($script:RunDir) {
     $ok = -not $script:Failed -and $script:VerifyState -ne 'failed' -and $script:Promoted -ne 'failed'
     $prism = Get-IcVarValue $VarFile 'nutanix_endpoint'

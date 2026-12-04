@@ -8,6 +8,7 @@
 #   tools/image-channel.sh [--var-file FILE] ensure   STREAM
 #   tools/image-channel.sh [--var-file FILE] delete   IMAGE_NAME
 #   tools/image-channel.sh [--var-file FILE] check    [--json] [STREAM...]
+#   (--var-file may be given twice: an environment file, then an image setup file.)
 #
 # check: is this Prism Central ready to build on? Reachable, credentials, v4 APIs, the var
 # file's cluster and subnet (exactly one each), and for each STREAM its categories (created
@@ -39,7 +40,7 @@ KEY_CHANNEL=image-channel
 
 die() { printf 'image-channel: ERROR: %s\n' "$*" >&2; exit 1; }
 log() { printf 'image-channel: %s\n' "$*" >&2; }
-usage() { sed -n '2,9p' "$0" >&2; exit 64; }
+usage() { sed -n '2,10p' "$0" >&2; exit 64; }
 need() { command -v "$1" >/dev/null || die "$1 is required"; }
 for t in curl jq; do need "$t"; done
 
@@ -53,8 +54,17 @@ valid_stream() {
 }
 
 # --- connection --------------------------------------------------------------
+# --var-file may repeat (an environment file and an image setup file); the last value wins.
 var_file=""
-if [[ ${1:-} == --var-file || ${1:-} == -var-file ]]; then var_file=$2; shift 2; fi
+while [[ ${1:-} == --var-file || ${1:-} == -var-file ]]; do
+  [[ -r ${2:-} ]] || die "cannot read var file ${2:-}"
+  if [[ -z $var_file ]]; then var_file=$2
+  else
+    [[ $var_file == "$WORK/vars.hcl" ]] || { cat "$var_file"; echo; } > "$WORK/vars.hcl"
+    { cat "$2"; echo; } >> "$WORK/vars.hcl"; var_file=$WORK/vars.hcl
+  fi
+  shift 2
+done
 # var_value NAME: the value of NAME = "x" or NAME = x in the var file, if any.
 var_value() {
   [[ -n $var_file ]] || return 0
