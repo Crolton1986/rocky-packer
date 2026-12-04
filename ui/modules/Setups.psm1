@@ -156,6 +156,10 @@ function Get-UiSetupStreams { @(Get-UiSetups | Where-Object { -not $_.error } | 
 # Create (no OldName) or change a setup; renaming moves the file.
 function Save-UiSetup($Data, [string]$OldName) {
   $s = Assert-UiSetup $Data
+  # The build would stop on this anyway (build.sh/build.ps1), but say so where the box is ticked.
+  if ($s.enable_hooks -and -not (Get-ChildItem (Join-Path $env:IMAGEUI_ROOT 'hooks') -Filter '*.sh' -File -ErrorAction SilentlyContinue)) {
+    throw 'Run hooks is ticked, but hooks/ has no *.sh files, only examples. Copy one to a .sh name (hooks/README.md), or untick it.'
+  }
   $f = Get-UiSetupFile $s.name
   if ((-not $OldName -or $OldName -ne $s.name) -and (Test-Path -LiteralPath $f)) { throw "A setup called $($s.name) already exists." }
   if ($OldName) { $null = Get-UiSetup $OldName }

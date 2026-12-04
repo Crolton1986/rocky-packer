@@ -270,6 +270,15 @@ function New-BuildKey {
   return @('-var', "ssh_private_key_file=$key", '-var', "ssh_public_key=$((Get-Content "$key.pub" -Raw).Trim())")
 }
 
+# enable_hooks with no hooks/*.sh fails inside the builder VM minutes in (50-hooks.sh), so
+# stop before anything starts. hooks/ ships only *.example files.
+function Assert-Hooks {
+  if ("$(Get-IcVarValue $VarFile 'enable_hooks')" -ne 'true') { return }
+  if (-not (Get-ChildItem (Join-Path $Root 'hooks') -Filter '*.sh' -File -ErrorAction SilentlyContinue)) {
+    Die 'enable_hooks = true but hooks/ has no *.sh files (only examples). Copy one, e.g. Copy-Item hooks/10-site-ca.sh.example hooks/10-site-ca.sh, or set enable_hooks = false'
+  }
+}
+
 function Write-PluginVersion {
   $p = (& $Packer plugins installed 2>$null) | Where-Object { $_ -match 'nutanix' } | ForEach-Object { Split-Path "$_" -Leaf }
   Log "Nutanix plugin: $(if ($p) { $p -join ', ' } else { 'not found' })"
@@ -356,6 +365,7 @@ try {
     $null = Start-Transcript -LiteralPath (Join-Path $script:RunDir 'build.log') -Append -UseMinimalHeader
     Log "run $RunId, history in $script:RunDir"
   }
+  if (-not $Lint -and -not $VerifyOnly) { Assert-Hooks }
   if (-not $Lint) { New-Item -ItemType Directory -Force $Out | Out-Null; Assert-Ready (Get-DefaultStream) }
   $Gpg = Find-Gpg
   Log "gpg: $Gpg"

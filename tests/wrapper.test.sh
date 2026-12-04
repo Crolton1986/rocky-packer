@@ -28,19 +28,22 @@ sed 's/cluster-01/cluster-99/' "$WORK/site.pkrvars.hcl" > "$WORK/badcluster.pkrv
 # The same site split in two: an environment file and an image setup file.
 grep -v cluster_name "$WORK/site.pkrvars.hcl" > "$WORK/env.pkrvars.hcl"
 printf 'cluster_name = "cluster-01"\ncis_level = 1\nimage_stream = "rocky10-cis-l{level}"\n' > "$WORK/setup.pkrvars.hcl"
+printf 'enable_hooks = true\n' > "$WORK/hooks.pkrvars.hcl"
 last() { cat "$FAKE_LAST"; }
 said() { cat "$WORK/out" "$WORK/err" | grep -c -- "$1" || true; }
 marks() { find "$OUTPUT_DIR/.ready" -name '*.json' 2>/dev/null | wc -l | tr -d ' '; }
 
 run_suite() {
   local kind=$1; shift
-  local -a w=("$@") vf nopromote keepfailed rollback runid check badvf twovf
+  local -a w=("$@") vf nopromote keepfailed rollback runid check badvf twovf hooksvf
   if [[ $kind == bash ]]; then
     vf=(-var-file "$WORK/site.pkrvars.hcl"); nopromote=(--no-promote); keepfailed=(--keep-failed); rollback=(--rollback); runid=(--run-id)
     check=(--check); badvf=(-var-file "$WORK/badcluster.pkrvars.hcl"); twovf=(-var-file "$WORK/env.pkrvars.hcl" -var-file "$WORK/setup.pkrvars.hcl")
+    hooksvf=(-var-file "$WORK/site.pkrvars.hcl" -var-file "$WORK/hooks.pkrvars.hcl")
   else
     vf=(-VarFile "$WORK/site.pkrvars.hcl"); nopromote=(-NoPromote); keepfailed=(-KeepFailed); rollback=(-Rollback); runid=(-RunId)
     check=(-Check); badvf=(-VarFile "$WORK/badcluster.pkrvars.hcl"); twovf=(-VarFile "$WORK/env.pkrvars.hcl,$WORK/setup.pkrvars.hcl")
+    hooksvf=(-VarFile "$WORK/site.pkrvars.hcl,$WORK/hooks.pkrvars.hcl")
   fi
   rm -rf "$OUTPUT_DIR"
   rec() { sed -n "s/^$2=//p" "$OUTPUT_DIR/runs/$1/run.txt" 2>/dev/null | paste -sd' ' -; }
@@ -103,6 +106,9 @@ run_suite() {
   is "both files reach Packer" "latest 1" "$(state "$(last)") $(grep -c 'setup.pkrvars.hcl' "$WORK/packer-args" || true)"
   t "split files share the site file's ready mark" 0 "${w[@]}" "${vf[@]}" "${nopromote[@]}"
   is "no new check" "1 0" "$(said 'Prism Central ready (checked') $(said 'checking Prism Central is ready')"
+  before=$(last)
+  t "enable_hooks with no hooks/*.sh stops at once" 1 "${w[@]}" "${hooksvf[@]}"
+  is "says so, before the check and packer" "1 0 $before" "$(said 'hooks/ has no \*.sh files') $(said 'Prism Central ready') $(last)"
   stop_mock
 }
 

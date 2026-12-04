@@ -248,6 +248,17 @@ $bad
 Fix: git pull (needs .gitattributes), then: git checkout -- scripts hooks scap cloud-init packer"
 }
 
+# enable_hooks with no hooks/*.sh fails inside the builder VM minutes in (50-hooks.sh), so
+# stop before anything starts. hooks/ ships only *.example files.
+check_hooks() {
+  local on hooks
+  [[ -n $var_file ]] || return 0
+  on=$(sed -nE 's/^[[:space:]]*enable_hooks[[:space:]]*=[[:space:]]*"?([a-z]+)"?.*/\1/p' "$var_file" | tail -1)
+  [[ $on == true ]] || return 0
+  hooks=$(find "$ROOT/hooks" -maxdepth 1 -name '*.sh' -type f 2>/dev/null | head -1)
+  [[ -n $hooks ]] || die "enable_hooks = true but hooks/ has no *.sh files (only examples). Copy one, e.g. cp hooks/10-site-ca.sh.example hooks/10-site-ca.sh, or set enable_hooks = false"
+}
+
 log_plugin_version() {
   log "Nutanix plugin: $("$PACKER" plugins installed 2>/dev/null | grep -i nutanix | xargs -n1 basename 2>/dev/null | paste -sd, - || true)"
 }
@@ -445,6 +456,7 @@ fi
 mkdir -p "$OUT"
 if [[ $check_only == true ]]; then ensure_ready "$(default_stream)" force; exit 0; fi
 [[ $lint == true ]] || start_run
+[[ $lint == true || -n $verify_only ]] || check_hooks
 [[ $lint == true ]] || ensure_ready "$(default_stream)"
 ensure_packer
 check_plugin_constraint

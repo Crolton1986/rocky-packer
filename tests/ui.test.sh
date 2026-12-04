@@ -72,6 +72,7 @@ is "duplicate setup refused" 400 "$(post POST /api/setups "$L1")"
 is "disk too small refused" 400 "$(post POST /api/setups '{"name":"tiny","disk_size_gb":20}')"
 is "says why" 1 "$(body .error | grep -c 'too small')"
 is "parent filesystem must come first" 400 "$(post POST /api/setups '{"name":"order","lv_layout":[{"mount":"/var/log","size_gb":2,"options":"nodev"},{"mount":"/var","size_gb":5,"options":"nodev"}]}')"
+is "hooks ticked with no hooks/*.sh refused" "400 1" "$(post POST /api/setups '{"name":"hooked","enable_hooks":true}') $(body .error | grep -c 'no \*.sh files')"
 is "second setup (level 2)" 200 "$(post POST /api/setups '{"name":"rocky-l2","cis_level":2,"disk_size_gb":60}')"
 get /api/status >/dev/null
 is "status lists setups with their streams" "rocky-l1 rocky10-cis-l1 rocky10-cis-l2" "$(body '.setups[0].name') $(body '.setups[0].stream') $(body '.setups[1].stream')"
