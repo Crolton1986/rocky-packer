@@ -40,6 +40,7 @@ else
   for c in clone_a clone_b; do
     mkdir -p "$out/verify/$c"
     echo "${FAKE_VERIFY:-PASS}" > "$out/verify/$c/result"
+    echo "fake checks: ${FAKE_VERIFY:-PASS}" > "$out/verify/$c/checks.txt"
     echo "id-$c" > "$out/verify/$c/machine-id"; echo "key-$c" > "$out/verify/$c/hostkey"
   done
 fi
@@ -55,26 +56,33 @@ last() { cat "$FAKE_LAST"; }
 
 run_suite() {
   local kind=$1; shift
-  local -a w=("$@") vf nopromote keepfailed rollback
+  local -a w=("$@") vf nopromote keepfailed rollback runid
   if [[ $kind == bash ]]; then
-    vf=(-var-file "$WORK/site.pkrvars.hcl"); nopromote=(--no-promote); keepfailed=(--keep-failed); rollback=(--rollback)
+    vf=(-var-file "$WORK/site.pkrvars.hcl"); nopromote=(--no-promote); keepfailed=(--keep-failed); rollback=(--rollback); runid=(--run-id)
   else
-    vf=(-VarFile "$WORK/site.pkrvars.hcl"); nopromote=(-NoPromote); keepfailed=(-KeepFailed); rollback=(-Rollback)
+    vf=(-VarFile "$WORK/site.pkrvars.hcl"); nopromote=(-NoPromote); keepfailed=(-KeepFailed); rollback=(-Rollback); runid=(-RunId)
   fi
+  rm -rf "$OUTPUT_DIR"
+  rec() { sed -n "s/^$2=//p" "$OUTPUT_DIR/runs/$1/run.txt" 2>/dev/null | paste -sd' ' -; }
   start_mock '{"categories": [], "images": []}'
 
-  t "build, verify, promote" 0 "${w[@]}" "${vf[@]}"
+  t "build, verify, promote" 0 "${w[@]}" "${vf[@]}" "${runid[@]}" run-ok
   local first; first=$(last)
   is "first image latest" latest "$(state "$first")"
   is "build-info says promoted" "promoted=yes" "$(grep '^promoted=' "$OUTPUT_DIR/build-info.txt")"
   is "build-info names the stream" "image_stream=$S" "$(grep '^image_stream=' "$OUTPUT_DIR/build-info.txt")"
+  is "run record" "passed passed yes pc.example.invalid $first" \
+    "$(rec run-ok result) $(rec run-ok verify) $(rec run-ok promoted) $(rec run-ok prism) $(rec run-ok image_name)"
+  is "run keeps verify results and log" "yes yes" \
+    "$([[ -f $OUTPUT_DIR/runs/run-ok/verify/clone_a/checks.txt ]] && echo yes) $([[ -s $OUTPUT_DIR/runs/run-ok/build.log ]] && echo yes)"
 
   t "second build replaces latest" 0 "${w[@]}" "${vf[@]}"
   local second; second=$(last)
   is "second image latest, first verified" "latest verified 1" "$(state "$second") $(state "$first") $(latest_count)"
 
-  FAKE_VERIFY=FAIL t "verify failure fails the build" 1 "${w[@]}" "${vf[@]}"
+  FAKE_VERIFY=FAIL t "verify failure fails the build" 1 "${w[@]}" "${vf[@]}" "${runid[@]}" run-bad
   is "failed image deleted" "" "$(state "$(last)")"
+  is "run record of the failure" "failed failed yes" "$(rec run-bad result) $(rec run-bad verify) $(rec run-bad deleted)"
   is "second image still sole latest" "latest 1" "$(state "$second") $(latest_count)"
 
   FAKE_VERIFY=FAIL t "verify failure with keep-failed" 1 "${w[@]}" "${vf[@]}" "${keepfailed[@]}"

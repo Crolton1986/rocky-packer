@@ -5,6 +5,7 @@
 #   CIS_LEVEL=2 ./build.sh ...   # overrides cis_level from the var file
 #   ./build.sh --lint      # fmt, validate, shellcheck and tests only; no Nutanix access needed
 #   ./build.sh -var-file FILE --rollback STREAM   # move STREAM-latest back one image
+#   --run-id ID: name of this run's history folder, output/runs/ID (default: UTC timestamp)
 #
 # After verify passes the image is promoted: tagged STREAM-latest (README, "Image channels").
 # Needs: bash, curl, gpg, jq, ssh-keygen, unzip, sha256sum. Credentials come from the
@@ -29,7 +30,7 @@ trap 'printf "ERROR: line %s: %s (exit %s)\n       while: %s\n" "$LINENO" "$BASH
 need() { command -v "$1" >/dev/null || die "$1 is required"; }
 
 var_file=""; skip_verify=false; verify_only=""; lint=false; promote=true; keep_failed=false
-stream_arg=""; rollback=""
+stream_arg=""; rollback=""; run_id=""
 while [[ $# -gt 0 ]]; do
   case $1 in
     -var-file|--var-file) var_file=$(cd "$(dirname "$2")" && pwd)/$(basename "$2"); shift 2 ;;
@@ -40,7 +41,8 @@ while [[ $# -gt 0 ]]; do
     --keep-failed) keep_failed=true; shift ;;
     --stream) stream_arg=$2; shift 2 ;;
     --rollback) rollback=$2; shift 2 ;;
-    -h|--help) sed -n '2,11p' "$0"; exit 0 ;;
+    --run-id) run_id=$2; shift 2 ;;
+    -h|--help) sed -n '2,12p' "$0"; exit 0 ;;
     *) die "unknown argument $1" ;;
   esac
 done
@@ -55,7 +57,8 @@ if [[ -n ${NUTANIX_API_KEY:-} ]]; then
 fi
 
 WORK=$(mktemp -d)
-BUILT_IMAGE=""; VERIFYING=false; PROMOTED=""; IMAGE_STREAM=""; IMAGE_NAME=""
+BUILT_IMAGE=""; VERIFYING=false; PROMOTED=""; VERIFY_STATE="not run"; DELETED=""
+RUN_DIR=""; STARTED=$(date -u +%Y-%m-%dT%H:%M:%SZ); IMAGE_STREAM=""; IMAGE_NAME=""
 # channel ARGS...: run tools/image-channel.sh against the same Prism Central as Packer.
 channel() { "$CHANNEL" ${var_file:+--var-file "$var_file"} "$@"; }
 # A build that published an image and then failed verify (or was stopped during it) deletes
@@ -63,16 +66,53 @@ channel() { "$CHANNEL" ${var_file:+--var-file "$var_file"} "$@"; }
 on_exit() {
   local rc=$?
   if [[ $rc -ne 0 && $VERIFYING == true && -n $BUILT_IMAGE ]]; then
+    VERIFY_STATE=failed
     if [[ $keep_failed == true ]]; then
-      log "kept $BUILT_IMAGE, which did not pass verify (--keep-failed)"
+      DELETED="no (--keep-failed)"; log "kept $BUILT_IMAGE, which did not pass verify (--keep-failed)"
     elif channel delete "$BUILT_IMAGE"; then
-      log "deleted $BUILT_IMAGE, which did not pass verify"
+      DELETED=yes; log "deleted $BUILT_IMAGE, which did not pass verify"
     else
-      log "could not delete $BUILT_IMAGE; remove it in Prism (Images) or with: tools/image-channel.sh delete $BUILT_IMAGE"
+      DELETED=failed; log "could not delete $BUILT_IMAGE; remove it in Prism (Images) or with: tools/image-channel.sh delete $BUILT_IMAGE"
     fi
   fi
+  [[ -z $RUN_DIR ]] || write_run_record "$rc"
   rm -rf "$WORK" "$OUT/.keys"
   exit "$rc"
+}
+
+# History for people and the local UI: output/runs/<id>/ keeps build.log (everything this
+# run printed), run.txt (one key=value per line) and copies of build-info and verify results.
+start_run() {
+  RUN_ID=${run_id:-$(date -u +%Y%m%d-%H%M%S)}
+  [[ $RUN_ID =~ ^[A-Za-z0-9._-]+$ ]] || die "--run-id may only use letters, digits, '.', '_' and '-'"
+  RUN_DIR=$OUT/runs/$RUN_ID
+  mkdir -p "$RUN_DIR"
+  exec > >(tee -a "$RUN_DIR/build.log") 2>&1
+  log "run $RUN_ID, history in $RUN_DIR"
+}
+write_run_record() {
+  local rc=$1 prism=""
+  [[ -z $var_file ]] || prism=$(sed -nE 's/^[[:space:]]*nutanix_endpoint[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' "$var_file" | tail -1)
+  {
+    echo "run_id=$RUN_ID"
+    echo "started=$STARTED"
+    echo "finished=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    echo "result=$([[ $rc -eq 0 ]] && echo passed || echo failed)"
+    [[ $rc -eq 0 ]] || echo "failed_step=$STEP"
+    echo "mode=$(if [[ -n $verify_only ]]; then echo verify-only; else echo build; fi)"
+    echo "prism=${prism:-${NUTANIX_ENDPOINT:-}}"
+    echo "cis_level=${CIS_LEVEL:-}"
+    echo "image_name=${IMAGE_NAME:-}"
+    echo "image_stream=$IMAGE_STREAM"
+    echo "verify=$VERIFY_STATE"
+    echo "promoted=$PROMOTED"
+    [[ -z $DELETED ]] || echo "deleted=$DELETED"
+  } > "$RUN_DIR/run.txt"
+  [[ ! -f $OUT/build-info.txt || $rc -ne 0 ]] || cp "$OUT/build-info.txt" "$RUN_DIR/"
+  [[ $VERIFY_STATE == passed || $VERIFY_STATE == failed ]] || return 0
+  for c in clone_a clone_b; do
+    [[ ! -f $OUT/verify/$c/checks.txt ]] || { mkdir -p "$RUN_DIR/verify/$c"; cp "$OUT/verify/$c/checks.txt" "$OUT/verify/$c/result" "$RUN_DIR/verify/$c/" 2>/dev/null || true; }
+  done
 }
 trap on_exit EXIT
 
@@ -278,7 +318,7 @@ run_verify() {
   [[ -n $a && $a != "$b" ]] || die "clones share machine-id '$a'; generalize did not work"
   [[ $(cat "$OUT/verify/clone_a/hostkey") != $(cat "$OUT/verify/clone_b/hostkey") ]] \
     || die "clones share an SSH host key"
-  VERIFYING=false
+  VERIFYING=false; VERIFY_STATE=passed
   log "verify passed: both clones PASS, machine-ids and host keys differ"
 }
 
@@ -294,7 +334,7 @@ write_info() {
     echo "image_stream=$IMAGE_STREAM"
     echo "promoted=$PROMOTED"
   } > "$OUT/build-info.txt"
-  (cd "$OUT" && find . -type f ! -name 'SHA256SUMS*' ! -path './.keys/*' -print0 | sort -z \
+  (cd "$OUT" && find . -type f ! -name 'SHA256SUMS*' ! -path './.keys/*' ! -path './runs/*' -print0 | sort -z \
     | xargs -0 sha256sum > "$WORK/sums" && mv "$WORK/sums" SHA256SUMS)
   log "artifacts in $OUT (build-info.txt, build/, verify/, SHA256SUMS)"
 }
@@ -345,6 +385,7 @@ if [[ -n $rollback ]]; then
   exit 0
 fi
 mkdir -p "$OUT"
+[[ $lint == true ]] || start_run
 ensure_packer
 check_plugin_constraint
 check_line_endings
@@ -358,7 +399,7 @@ else
   run_build
 fi
 if [[ $skip_verify == true ]]; then
-  PROMOTED="no (verify skipped)"
+  PROMOTED="no (verify skipped)"; VERIFY_STATE=skipped
 else
   run_verify
   run_promote

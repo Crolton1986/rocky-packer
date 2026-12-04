@@ -209,7 +209,12 @@ output/
   verify/clone_a/checks.txt   PASS/FAIL per check on a deployed clone, plus its OpenSCAP report
   verify/clone_b/...
   SHA256SUMS
+  runs/<run-id>/              one folder per run, kept across runs: build.log (everything the
+                              run printed), run.txt (result, image, stream, verify, promoted),
+                              build-info.txt and the verify results
 ```
+
+`--run-id <name>` (`-RunId`) names the run's folder; the default is the UTC start time.
 
 ## Running from Jenkins
 

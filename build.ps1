@@ -34,7 +34,8 @@ param(
   [switch]$NoPromote,
   [switch]$KeepFailed,
   [string]$Stream,     # stream for -VerifyOnly; default from the var file or the CIS level
-  [string]$Rollback
+  [string]$Rollback,
+  [string]$RunId       # name of this run's history folder, output/runs/<RunId> (default: UTC timestamp)
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -285,6 +286,8 @@ function Get-VarFileArgs { if ($VarFile) { @("-var-file=$((Resolve-Path $VarFile
 $SavedUser = $env:NUTANIX_USERNAME; $SavedPass = $env:NUTANIX_PASSWORD
 Import-Module (Join-Path $Root 'tools/ImageChannel.psm1') -Force
 $script:BuiltImage = $null; $script:Verifying = $false; $script:Promoted = ''; $imageStream = ''
+$script:VerifyState = 'not run'; $script:Deleted = ''; $script:RunDir = $null; $imageName = ''
+$script:Started = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
 $Work = Join-Path ([IO.Path]::GetTempPath()) ("rocky-packer-" + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory $Work | Out-Null
 try {
@@ -300,6 +303,16 @@ try {
     Set-Step "rolling back $Rollback"
     $null = Invoke-IcRollback -Conn (New-IcConnection -VarFile $VarFile) -Stream $Rollback
     return
+  }
+  # History for people and the local UI: output/runs/<id>/ keeps build.log (everything this run
+  # printed), run.txt (one key=value per line) and copies of build-info and verify results.
+  if (-not $Lint) {
+    if (-not $RunId) { $RunId = (Get-Date).ToUniversalTime().ToString('yyyyMMdd-HHmmss') }
+    if ($RunId -notmatch '^[A-Za-z0-9._-]+$') { Die "-RunId may only use letters, digits, '.', '_' and '-'" }
+    $script:RunDir = Join-Path $Out "runs/$RunId"
+    New-Item -ItemType Directory -Force $script:RunDir | Out-Null
+    $null = Start-Transcript -LiteralPath (Join-Path $script:RunDir 'build.log') -Append -UseMinimalHeader
+    Log "run $RunId, history in $script:RunDir"
   }
   $Gpg = Find-Gpg
   Log "gpg: $Gpg"
@@ -370,7 +383,7 @@ try {
     $ka = (Get-Content (Join-Path $Out 'verify/clone_a/hostkey') -Raw).Trim()
     $kb = (Get-Content (Join-Path $Out 'verify/clone_b/hostkey') -Raw).Trim()
     if ($ka -eq $kb) { Die 'clones share an SSH host key' }
-    $script:Verifying = $false
+    $script:Verifying = $false; $script:VerifyState = 'passed'
     Log 'verify passed: both clones PASS, machine-ids and host keys differ'
     if ($NoPromote) { $script:Promoted = 'no (-NoPromote)'; Log "not promoting $imageName (-NoPromote)" }
     else {
@@ -384,7 +397,7 @@ try {
       $script:Promoted = 'yes'
     }
   }
-  else { $script:Promoted = 'no (verify skipped)' }
+  else { $script:Promoted = 'no (verify skipped)'; $script:VerifyState = 'skipped' }
 
   Set-Step 'writing build-info.txt and SHA256SUMS'
   $info = @("image_name=$imageName", "packer=$(& $Packer version | Select-Object -First 1)")
@@ -393,7 +406,7 @@ try {
   $info += "verify=$(if ($SkipVerify) { 'skipped' } else { 'passed' })"
   $info += "image_stream=$imageStream", "promoted=$script:Promoted"
   Set-Content (Join-Path $Out 'build-info.txt') $info
-  $sums = Get-ChildItem $Out -Recurse -File | Where-Object { $_.FullName -notmatch '[\\/]\.keys[\\/]' -and $_.Name -ne 'SHA256SUMS' } |
+  $sums = Get-ChildItem $Out -Recurse -File | Where-Object { $_.FullName -notmatch '[\\/](\.keys|runs)[\\/]' -and $_.Name -ne 'SHA256SUMS' } |
     Sort-Object FullName | ForEach-Object {
       "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower())  ./$([IO.Path]::GetRelativePath($Out, $_.FullName) -replace '\\', '/')"
     }
@@ -414,11 +427,34 @@ finally {
   # A build that published an image and then failed verify (or was stopped during it) deletes
   # that image, so only verified images stay in Prism. -KeepFailed keeps it for debugging.
   if ($script:Verifying -and $script:BuiltImage) {
-    if ($KeepFailed) { Log "kept $script:BuiltImage, which did not pass verify (-KeepFailed)" }
+    $script:VerifyState = 'failed'
+    if ($KeepFailed) { $script:Deleted = 'no (-KeepFailed)'; Log "kept $script:BuiltImage, which did not pass verify (-KeepFailed)" }
     else {
-      try { Remove-IcImage -Conn (New-IcConnection -VarFile $VarFile) -Name $script:BuiltImage; Log "deleted $script:BuiltImage, which did not pass verify" }
-      catch { Log "could not delete $($script:BuiltImage): $($_.Exception.Message). Remove it in Prism (Images) or with: ./tools/ImageChannel.ps1 delete $script:BuiltImage" }
+      try { Remove-IcImage -Conn (New-IcConnection -VarFile $VarFile) -Name $script:BuiltImage; $script:Deleted = 'yes'; Log "deleted $script:BuiltImage, which did not pass verify" }
+      catch { $script:Deleted = 'failed'; Log "could not delete $($script:BuiltImage): $($_.Exception.Message). Remove it in Prism (Images) or with: ./tools/ImageChannel.ps1 delete $script:BuiltImage" }
     }
+  }
+  if ($script:RunDir) {
+    $ok = -not $script:Failed -and $script:VerifyState -ne 'failed' -and $script:Promoted -ne 'failed'
+    $prism = Get-IcVarValue $VarFile 'nutanix_endpoint'
+    $rec = @("run_id=$RunId", "started=$script:Started", "finished=$((Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ'))",
+      "result=$(if ($ok) { 'passed' } else { 'failed' })")
+    if (-not $ok) { $rec += "failed_step=$script:Step" }
+    $rec += "mode=$(if ($VerifyOnly) { 'verify-only' } else { 'build' })", "prism=$(if ($prism) { $prism } else { $env:NUTANIX_ENDPOINT })",
+      "cis_level=$env:CIS_LEVEL", "image_name=$imageName", "image_stream=$imageStream", "verify=$script:VerifyState", "promoted=$script:Promoted"
+    if ($script:Deleted) { $rec += "deleted=$script:Deleted" }
+    Set-Content (Join-Path $script:RunDir 'run.txt') $rec
+    if ($ok -and (Test-Path (Join-Path $Out 'build-info.txt'))) { Copy-Item (Join-Path $Out 'build-info.txt') $script:RunDir }
+    if ($script:VerifyState -in 'passed', 'failed') {
+      foreach ($c in 'clone_a', 'clone_b') {
+        $src = Join-Path $Out "verify/$c"
+        if (Test-Path (Join-Path $src 'checks.txt')) {
+          $dst = New-Item -ItemType Directory -Force (Join-Path $script:RunDir "verify/$c")
+          Copy-Item (Join-Path $src 'checks.txt'), (Join-Path $src 'result') $dst -ErrorAction SilentlyContinue
+        }
+      }
+    }
+    try { $null = Stop-Transcript } catch { }
   }
   $env:NUTANIX_USERNAME = $SavedUser; $env:NUTANIX_PASSWORD = $SavedPass
   Remove-Item $Work -Recurse -Force -ErrorAction SilentlyContinue
