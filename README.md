@@ -336,6 +336,32 @@ The Prism account needs View and Create Category, and View, Update and Delete Im
 what the build needs. If the build is interrupted halfway, re-running the same command fixes
 the tags; [DESIGN](docs/DESIGN.md#image-channels) has the details.
 
+## Local web UI
+
+A small web page for the same jobs, run on your own machine: which image each Prism Central
+has tagged latest, the history of every build with its log and verify results, and buttons
+to start a build, roll back, or make a revoked image latest again. There is no central
+server; each person runs their own copy with their own API keys.
+
+```powershell
+Install-Module -Name Pode -Scope CurrentUser   # once, no admin needed
+./ui/Start-ImageUi.ps1
+```
+
+Then open `http://localhost:8090`. It listens on localhost only and has no sign-in, so only
+your computer can reach it. Needs PowerShell 7.4+; builds it starts run `build.ps1` on
+Windows and `build.sh` elsewhere, so the build requirements above still apply.
+
+On **Settings**, add each Prism Central: a name, the var file you build it with, and its API
+key. Keys are stored encrypted in `ui/data/` (gitignored): with Windows DPAPI, or elsewhere
+with AES-256-GCM and a key in `~/.config/rocky-packer-ui/master.key`
+(`IMAGEUI_MASTER_KEY_FILE` points somewhere else). The key is handed only to the build it
+starts, never written to its environment or a log.
+
+Each Prism Central builds into its own folder, `output/<name>/`, with its run history under
+`output/<name>/runs/`. One build runs at a time. Everything the UI does is listed on
+**History** (`ui/data/audit.jsonl`).
+
 ## Variables
 
 Credentials come from the environment only: `NUTANIX_API_KEY` (service account) or
@@ -439,6 +465,7 @@ scap/                     OpenSCAP tailoring, one file per CIS level
 cloud-init/               build-time and example user-data
 hooks/                    optional vendor hooks (off by default)
 keys/                     Rocky 10 and HashiCorp public signing keys
+ui/                       local web UI (Pode): images, builds, rollback
 tools/                    image channel tags (image-channel.sh, ImageChannel.ps1/.psm1)
 tests/                    image channel tests against a mock Prism Central
 docs/                     DESIGN, DEVIATIONS, PITFALLS

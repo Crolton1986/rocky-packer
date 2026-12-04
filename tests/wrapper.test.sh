@@ -16,35 +16,7 @@ S=rocky10-cis-l1
 
 latest=$(curl -fsS https://checkpoint-api.hashicorp.com/v1/check/packer | jq -r .current_version)
 mkdir -p "$WORK/bin"
-# Fake packer: `build` of packer/build publishes an untagged image to the mock and writes the
-# manifest; `build` of packer/verify writes clone results (FAKE_VERIFY=PASS|FAIL).
-cat > "$WORK/bin/packer" <<'EOF'
-#!/usr/bin/env bash
-case $1 in
-  version) echo "Packer v$FAKE_PACKER_VERSION"; exit 0 ;;
-  plugins) echo "/fake/github.com/nutanix-cloud-native/nutanix/packer-plugin-nutanix_v9.9.9_x5.0_linux_amd64"; exit 0 ;;
-  build) ;;
-  *) exit 0 ;;
-esac
-out=""
-for a in "$@"; do case $a in output_dir=*) out=${a#output_dir=} ;; esac; done
-tmpl=${!#}
-if [[ $tmpl == */build ]]; then
-  name="rocky-10.9-cis-l1-fake-$(date +%s%N)"
-  curl -fs -X POST -d "{\"name\":\"$name\"}" "$NUTANIX_API_BASE/mock/images" >/dev/null || exit 1
-  echo "$name" > "$FAKE_LAST"
-  mkdir -p "$out/build"
-  printf '{"builds":[{"custom_data":{"image_name":"%s","image_stream":"rocky10-cis-l1"}}]}\n' "$name" > "$out/packer-manifest.json"
-  echo "==> nutanix.rocky10: published $name"
-else
-  for c in clone_a clone_b; do
-    mkdir -p "$out/verify/$c"
-    echo "${FAKE_VERIFY:-PASS}" > "$out/verify/$c/result"
-    echo "fake checks: ${FAKE_VERIFY:-PASS}" > "$out/verify/$c/checks.txt"
-    echo "id-$c" > "$out/verify/$c/machine-id"; echo "key-$c" > "$out/verify/$c/hostkey"
-  done
-fi
-EOF
+cp "$ROOT/tests/fake-packer" "$WORK/bin/packer"
 chmod +x "$WORK/bin/packer"
 export PATH="$WORK/bin:$PATH" FAKE_PACKER_VERSION=$latest FAKE_LAST=$WORK/last OUTPUT_DIR=$WORK/output
 cat > "$WORK/site.pkrvars.hcl" <<'EOF'

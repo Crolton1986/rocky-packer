@@ -373,6 +373,8 @@ run_lint() {
     "$ROOT/tests/image-channel.test.sh" || die "image channel tests failed"
     step "lint: build.sh and build.ps1 end to end with a fake packer (tests/wrapper.test.sh)"
     "$ROOT/tests/wrapper.test.sh" || die "wrapper tests failed"
+    step "lint: local web UI against the mock Prism Central (tests/ui.test.sh, needs pwsh and Pode)"
+    "$ROOT/tests/ui.test.sh" || die "UI tests failed"
   else
     log "python3 not installed, image channel and wrapper tests skipped"
   fi

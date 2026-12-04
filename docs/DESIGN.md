@@ -213,3 +213,19 @@ images, two streams side by side. `tests/wrapper.test.sh` runs `build.sh` and `b
 end to end with a fake `packer` against the same mock: promotion, failed verify (image
 deleted, or kept with `--keep-failed`), `--no-promote`, a failed promotion, rollback.
 `build.sh --lint` and CI run both. None of this has run against a real Prism Central yet.
+
+## Local web UI
+
+`ui/Start-ImageUi.ps1` is a Pode app in the style of the author's WxOnCallChanger: localhost
+only, no sign-in, a Host-header check against DNS rebinding and an `X-Image-Ui` header on every
+write against cross-site posts. It holds no tag logic of its own: it imports
+`tools/ImageChannel.psm1`, and builds are the normal `build.sh`/`build.ps1` started as a child
+process with `--run-id`, so the UI's history is the same `output/<pc>/runs/` a command-line
+run writes. Each Prism Central gets its own `OUTPUT_DIR` so two Prism Centrals' files never
+mix. Only one build runs at a time, because builds share `.tools/` and Packer's plugin folder.
+
+API keys are kept per Prism Central (the two can use different service accounts), encrypted
+the same way WxOnCallChanger does it, and passed only in the build child's environment.
+`tests/ui.test.sh` starts the UI against the mock Prism Central and the fake `packer` and
+drives it over HTTP: guards, settings, encrypted keys, two builds, history, rollback and
+forced promotion.

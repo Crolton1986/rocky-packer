@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Image builds</title>
+  <link rel="stylesheet" href="/public/app.css">
+  <script src="/public/app.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <svg class="brand-mark" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 3 7v10l9 5 9-5V7l-9-5zm0 2.3L18.7 8 12 11.7 5.3 8 12 4.3zM5 9.7l6 3.3v6.6l-6-3.3V9.7zm8 9.9V13l6-3.3v6.6l-6 3.3z"/></svg>
+      <span>Image builds</span>
+    </div>
+    <nav class="tabs" aria-label="Sections">
+      <a href="#images" data-tab="images">Images</a>
+      <a href="#builds" data-tab="builds">Builds</a>
+      <a href="#history" data-tab="history">History</a>
+      <a href="#settings" data-tab="settings">Settings</a>
+    </nav>
+    <div id="build-pill" class="pill" hidden></div>
+  </header>
+
+  <div class="pcbar" id="pcbar" aria-label="Prism Central"></div>
+
+  <main>
+    <section id="view-images" class="view" hidden>
+      <form id="build-form" class="panel build-form">
+        <h2>New build</h2>
+        <label>CIS level
+          <select name="cisLevel"><option value="1">Level 1</option><option value="2">Level 2</option></select>
+        </label>
+        <label class="check"><input type="checkbox" name="noPromote"> Don't tag it latest</label>
+        <label class="check"><input type="checkbox" name="keepFailed"> Keep it if verify fails</label>
+        <button class="btn primary" type="submit" id="build-start">Build on <span class="pc-name"></span></button>
+        <p class="hint">Builds, boots two test VMs, and if both pass tags the image latest. Takes 30 to 60 minutes. One build runs at a time.</p>
+      </form>
+      <div id="streams"></div>
+    </section>
+
+    <section id="view-builds" class="view" hidden>
+      <div class="split">
+        <div class="panel runs-panel">
+          <h2>Runs on <span class="pc-name"></span></h2>
+          <table class="runs"><thead><tr><th>Started</th><th>Result</th><th>Image</th><th>Promoted</th></tr></thead><tbody id="runs"></tbody></table>
+        </div>
+        <div class="panel run-detail" id="run-detail"><p class="hint">Pick a run to see its details and log.</p></div>
+      </div>
+    </section>
+
+    <section id="view-history" class="view" hidden>
+      <div class="panel"><h2>Activity</h2><ul id="audit" class="audit"></ul></div>
+    </section>
+
+    <section id="view-settings" class="view" hidden>
+      <div class="panel">
+        <h2>Prism Centrals</h2>
+        <p class="hint">Each one needs the var file you build with (it names the Prism Central, cluster and subnet) and an API key for a service account that can build images and change categories. Keys are stored encrypted: <span id="key-protection"></span>.</p>
+        <table class="pcs"><thead><tr><th>Name</th><th>Prism Central</th><th>Var file</th><th>API key</th><th></th></tr></thead><tbody id="pcs"></tbody></table>
+      </div>
+      <form id="pc-form" class="panel pc-form">
+        <h2 id="pc-form-title">Add a Prism Central</h2>
+        <input type="hidden" name="id">
+        <label>Name <input name="name" required maxlength="40" placeholder="pc-east"></label>
+        <label>Var file <input name="varFile" required placeholder="/path/to/site.pkrvars.hcl"></label>
+        <label>API key <input name="apiKey" type="password" autocomplete="off" placeholder="paste the key"></label>
+        <div class="row">
+          <button class="btn primary" type="submit">Save</button>
+          <button class="btn" type="button" id="pc-cancel" hidden>Cancel</button>
+        </div>
+      </form>
+    </section>
+  </main>
+
+  <div id="toast" role="status" hidden></div>
+</body>
+</html>
