@@ -224,8 +224,23 @@ process with `--run-id`, so the UI's history is the same `output/<pc>/runs/` a c
 run writes. Each Prism Central gets its own `OUTPUT_DIR` so two Prism Centrals' files never
 mix. Only one build runs at a time, because builds share `.tools/` and Packer's plugin folder.
 
+Environments and image setups are separate var files. The environment file (written from the
+Settings form to `ui/data/env/<id>.pkrvars.hcl`) holds the site half; a setup holds only image
+variables and is refused if it sets a site key, a credential, or anything the build scripts
+pass themselves (base image, dates). That split is what makes a setup safe to zip or push to
+git, and it keeps the readiness mark valid for every setup: the mark's hash covers only site
+values and the key, so building another setup on a ready environment needs no new check, just
+the new stream's categories (`ensure`).
+
+The readiness check runs on save and on "Check again", with every setup's stream, and writes
+the same `output/<pc>/.ready/<hash>.json` the build scripts read. A build started when the mark
+is gone (a failed build, a settings change) checks first; one whose last check failed is
+refused until the check passes.
+
 API keys are kept per Prism Central (the two can use different service accounts), encrypted
 the same way WxOnCallChanger does it, and passed only in the build child's environment.
 `tests/ui.test.sh` starts the UI against the mock Prism Central and the fake `packer` and
-drives it over HTTP: guards, settings, encrypted keys, two builds, history, rollback and
-forced promotion.
+drives it over HTTP: guards, environments and readiness (a bad cluster refuses builds, a new
+key forces a check), encrypted keys, setups (validation, rename, zip round trip, a zip with
+site data refused, send to and pull from a local bare git repository), two builds, history,
+rollback and forced promotion.

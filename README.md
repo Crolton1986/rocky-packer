@@ -386,8 +386,28 @@ Then open `http://localhost:8090`. It listens on localhost only and has no sign-
 your computer can reach it. Needs PowerShell 7.4+; builds it starts run `build.ps1` on
 Windows and `build.sh` elsewhere, so the build requirements above still apply.
 
-On **Settings**, add each Prism Central: a name, the var file you build it with, and its API
-key. Keys are stored encrypted in `ui/data/` (gitignored): with Windows DPAPI, or elsewhere
+The UI keeps two things apart:
+
+- **Prism Centrals** (Settings) are where you build: address, cluster, subnet, optional mirror
+  and NTP servers, and an API key. "Fill in" copies these from an existing var file. Saving
+  runs the [readiness check](#ready-to-build) and shows each line of it; the badge says Ready
+  or Not ready. Builds reuse a passing check until the settings or the key change or a build
+  fails, then check again on their own. "Check again" runs it now.
+- **Image setups** (Setups) are what you build: stream, CIS level, image name, build VM size,
+  disk size, the separate filesystems, hooks. They hold no Prism Central settings, so one setup
+  builds on either Prism Central. The form checks what Packer would reject (and that the disk
+  fits the filesystems) before you save.
+
+A build is one setup on one Prism Central: pick the setup on Images and press Build. The UI
+passes the Prism Central's var file and the setup's var file to `build.sh`/`build.ps1`.
+
+Setups are stored in `ui/data/setups/<name>.pkrvars.hcl`. To share them, "Export zip" (and
+"Import zip" on another machine), or set a setup repository on Settings and use "Send to git"
+on a setup: the UI commits just that file to the repository and folder you named, with your
+own git sign-in (SSH key or credential helper; the UI stores no token), and "Pull from git"
+brings setups back. Prism Central settings never leave your machine.
+
+Keys are stored encrypted in `ui/data/` (gitignored): with Windows DPAPI, or elsewhere
 with AES-256-GCM and a key in `~/.config/rocky-packer-ui/master.key`
 (`IMAGEUI_MASTER_KEY_FILE` points somewhere else). The key is handed only to the build it
 starts, never written to its environment or a log.
@@ -499,7 +519,7 @@ scap/                     OpenSCAP tailoring, one file per CIS level
 cloud-init/               build-time and example user-data
 hooks/                    optional vendor hooks (off by default)
 keys/                     Rocky 10 and HashiCorp public signing keys
-ui/                       local web UI (Pode): images, builds, rollback
+ui/                       local web UI (Pode): Prism Centrals, image setups, builds, rollback
 tools/                    image channel tags (image-channel.sh, ImageChannel.ps1/.psm1)
 tests/                    image channel tests against a mock Prism Central
 docs/                     DESIGN, DEVIATIONS, PITFALLS

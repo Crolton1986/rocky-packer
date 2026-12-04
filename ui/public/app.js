@@ -40,6 +40,7 @@ function fmtRunId(id) {
 /* ---------- state ---------- */
 const state = { status: null, pc: localStorage.getItem('pc') || '', run: null, logOffset: 0, logTimer: null };
 const pcs = () => state.status?.pcs ?? [];
+const setups = () => state.status?.setups ?? [];
 const currentPc = () => pcs().find((p) => p.id === state.pc);
 
 /* ---------- top: tabs, Prism Central picker, build pill ---------- */
@@ -47,7 +48,7 @@ function showTab() {
   const tab = (location.hash || '#images').slice(1);
   $$('.view').forEach((v) => { v.hidden = v.id !== `view-${tab}`; });
   $$('.tabs a').forEach((a) => a.classList.toggle('active', a.dataset.tab === tab));
-  $('#pcbar').hidden = tab === 'settings' || tab === 'history';
+  $('#pcbar').hidden = tab === 'settings' || tab === 'history' || tab === 'setups';
   refreshTab(tab);
 }
 
@@ -55,6 +56,7 @@ function refreshTab(tab = (location.hash || '#images').slice(1)) {
   if (tab === 'images') loadImages();
   else if (tab === 'builds') loadRuns();
   else if (tab === 'history') loadAudit();
+  else if (tab === 'setups') renderSetups();
   else if (tab === 'settings') renderSettings();
 }
 
@@ -67,6 +69,7 @@ function renderPcBar() {
   if (!currentPc()) state.pc = pcs()[0].id;
   bar.innerHTML = pcs().map((p) => `<button type="button" class="chip${p.id === state.pc ? ' on' : ''}" data-pc="${esc(p.id)}" title="${esc(p.endpoint || '')}">${esc(p.name)}</button>`).join('');
   $$('.pc-name').forEach((e) => { e.textContent = currentPc()?.name ?? ''; });
+  renderBuildForm();
 }
 
 function renderBuildPill() {
@@ -78,7 +81,34 @@ function renderBuildPill() {
     const pc = pcs().find((p) => p.id === b.pcId);
     pill.innerHTML = `<span class="dot"></span>Building on ${esc(pc?.name ?? b.pcId)}`;
   }
-  $('#build-start').disabled = running;
+  renderBuildForm();
+}
+
+/* readiness of an environment, as a badge and a line of text */
+const READY = {
+  ready: ['ready', 'Ready'], warnings: ['warnings', 'Ready, with warnings'], notready: ['notready', 'Not ready'],
+  unchecked: ['unchecked', 'Not checked'], nokey: ['notready', 'No API key'],
+};
+const readyBadge = (r) => { const [cls, txt] = READY[r?.state] ?? READY.unchecked; return `<span class="badge ${cls}">${esc(txt)}</span>`; };
+const canBuild = (r) => ['ready', 'warnings', 'unchecked'].includes(r?.state);
+
+function renderBuildForm() {
+  const sel = $('#build-setup');
+  const keep = sel.value || localStorage.getItem('setup') || '';
+  const ok = setups().filter((x) => !x.error);
+  sel.innerHTML = ok.length ? ok.map((x) => `<option value="${esc(x.name)}">${esc(x.name)}${x.stream === x.name ? '' : ` (stream ${esc(x.stream)})`}</option>`).join('')
+    : '<option value="">No setups yet</option>';
+  if (ok.some((x) => x.name === keep)) sel.value = keep;
+  const pc = currentPc();
+  const r = pc?.readiness;
+  const line = $('#ready-line');
+  if (!pc) line.innerHTML = '';
+  else if (!ok.length) line.innerHTML = '<span class="warn">Create an image setup first.</span> <a href="#setups">Setups</a>';
+  else if (r?.state === 'ready' || r?.state === 'warnings') line.innerHTML = `${readyBadge(r)} ${esc(pc.name)} checked ${esc(fmtWhen(r.checked))}.`;
+  else if (r?.state === 'unchecked') line.innerHTML = `${readyBadge(r)} ${esc(r.detail || '')} Starting a build checks it first.`;
+  else line.innerHTML = `${readyBadge(r)} ${esc(pc.name)} can't be built on until its check passes. <a href="#settings">See why on Settings</a>`;
+  const running = !!state.status?.build?.running;
+  $('#build-start').disabled = running || !pc || !ok.length || !canBuild(r);
 }
 
 async function loadStatus() {
@@ -110,12 +140,12 @@ async function loadImages() {
           <td class="mono">${esc(i.name)}</td>
           <td>${esc(fmtWhen(i.created))}</td>
           <td class="act">${i.state === 'revoked' ? `<button class="btn small" data-promote="${esc(i.name)}" data-stream="${esc(s.stream)}">Make latest again</button>` : ''}</td>
-        </tr>`).join('');
+        </tr>`).join('') || '<tr><td colspan="4" class="hint">No image has passed verify in this stream yet.</td></tr>';
       return `
         <div class="panel stream">
           <div class="stream-head">
             <div><h2 class="mono">${esc(s.stream)}</h2>
-              <p class="latest-line">${latest ? `Latest: <span class="mono">${esc(latest.name)}</span>` : '<span class="warn">No image is tagged latest</span>'}</p></div>
+              <p class="latest-line">${latest ? `Latest: <span class="mono">${esc(latest.name)}</span>` : (s.images.length ? '<span class="warn">No image is tagged latest</span>' : 'Ready for its first image')}</p></div>
             <button class="btn danger" data-rollback="${esc(s.stream)}" ${latest ? '' : 'disabled'}>Roll back</button>
           </div>
           <table class="images"><thead><tr><th>State</th><th>Image</th><th>Created</th><th></th></tr></thead><tbody>${rows}</tbody></table>
@@ -149,14 +179,16 @@ async function startBuild(ev) {
   const pc = currentPc();
   if (!pc) return;
   try {
+    localStorage.setItem('setup', f.setup.value);
+    $('#build-start').disabled = true;
     const b = await api('POST', '/api/builds', {
-      pcId: pc.id, cisLevel: Number(f.cisLevel.value), noPromote: f.noPromote.checked, keepFailed: f.keepFailed.checked,
+      pcId: pc.id, setup: f.setup.value, noPromote: f.noPromote.checked, keepFailed: f.keepFailed.checked,
     });
     toast(`Build started on ${pc.name}.`);
     await loadStatus();
     state.run = b.runId;
     location.hash = '#builds';
-  } catch (e) { toast(e.message, true); }
+  } catch (e) { toast(e.message, true); await loadStatus(); }
 }
 
 /* ---------- Builds ---------- */
@@ -231,30 +263,157 @@ async function loadAudit() {
   } catch (e) { toast(e.message, true); }
 }
 
+/* ---------- Setups ---------- */
+function renderSetups() {
+  const repo = state.status?.setupRepo;
+  $('#setup-pull').hidden = !repo?.url;
+  $('#setups').innerHTML = setups().length ? setups().map((x) => x.error ? `
+    <tr><td></td><td class="mono">${esc(x.name)}</td><td colspan="4" class="error">${esc(x.error)}</td>
+      <td class="act"><button class="btn small danger" data-setup-del="${esc(x.name)}">Delete</button></td></tr>` : `
+    <tr>
+      <td><input type="checkbox" class="setup-pick" value="${esc(x.name)}" aria-label="Select ${esc(x.name)}"></td>
+      <td class="mono">${esc(x.name)}</td><td class="mono">${esc(x.stream)}</td><td>${esc(x.cis_level)}</td>
+      <td>${esc(x.disk_size_gb)} GB</td><td>${esc(x.description)}</td>
+      <td class="act">
+        <button class="btn small" data-setup-edit="${esc(x.name)}">Edit</button>
+        <button class="btn small" data-setup-copy="${esc(x.name)}">Duplicate</button>
+        ${repo?.url ? `<button class="btn small" data-setup-git="${esc(x.name)}">Send to git</button>` : ''}
+        <button class="btn small danger" data-setup-del="${esc(x.name)}">Delete</button>
+      </td>
+    </tr>`).join('') : '<tr><td colspan="7" class="hint">No setups yet. "New setup" starts from the defaults (Rocky 10, CIS level 1).</td></tr>';
+}
+
+function lvRow(r = { mount: '', size_gb: '', options: 'nodev,nosuid' }) {
+  return `<tr><td><input class="lv-mount mono" value="${esc(r.mount)}" placeholder="/var/log" required></td>
+    <td><input class="lv-size" type="number" min="1" value="${esc(r.size_gb)}" required></td>
+    <td><input class="lv-opts mono" value="${esc(r.options)}"></td>
+    <td class="act"><button class="btn small danger" type="button" data-lv-del>Remove</button></td></tr>`;
+}
+function setupSummary() {
+  const f = $('#setup-form');
+  const lv = $$('#lv-rows .lv-size').reduce((n, i) => n + (Number(i.value) || 0), 0);
+  const stream = f.image_stream.value.replaceAll('{level}', f.cis_level.value);
+  $('#setup-summary').textContent = `Images go to stream ${stream}. Disk needs about ${10 + lv} GB (10 GB root + ${lv} GB of filesystems); this setup has ${f.disk_size_gb.value || 0} GB.`;
+}
+function openSetup(data, oldName, title) {
+  const f = $('#setup-form');
+  f.hidden = false;
+  f.oldName.value = oldName || '';
+  for (const k of ['name', 'description', 'image_stream', 'cis_level', 'image_name', 'boot_type', 'cpu', 'memory_mb', 'disk_size_gb']) f[k].value = data[k] ?? '';
+  f.enable_hooks.checked = !!data.enable_hooks;
+  f.force_deregister.checked = !!data.force_deregister;
+  $('#lv-rows').innerHTML = (data.lv_layout || []).map(lvRow).join('');
+  $('#setup-form-title').textContent = title;
+  setupSummary();
+  f.scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
+const setupByName = (n) => setups().find((x) => x.name === n);
+function newSetup() { openSetup({ ...state.status.setupDefaults, name: '' }, '', 'New setup'); }
+
+async function saveSetup(ev) {
+  ev.preventDefault();
+  const f = ev.target;
+  const body = {
+    name: f.name.value, description: f.description.value, image_stream: f.image_stream.value, cis_level: Number(f.cis_level.value),
+    image_name: f.image_name.value, boot_type: f.boot_type.value, cpu: Number(f.cpu.value), memory_mb: Number(f.memory_mb.value),
+    disk_size_gb: Number(f.disk_size_gb.value), enable_hooks: f.enable_hooks.checked, force_deregister: f.force_deregister.checked,
+    lv_layout: $$('#lv-rows tr').map((tr) => ({ mount: $('.lv-mount', tr).value, size_gb: Number($('.lv-size', tr).value), options: $('.lv-opts', tr).value })),
+  };
+  try {
+    const old = f.oldName.value;
+    const r = old ? await api('PUT', `/api/setups/${encodeURIComponent(old)}`, body) : await api('POST', '/api/setups', body);
+    toast(`Saved ${r.name}.`);
+    f.hidden = true;
+    await loadStatus();
+    renderSetups();
+  } catch (e) { toast(e.message, true); }
+}
+
+async function deleteSetup(name) {
+  if (!confirm(`Delete image setup ${name}? Images already built from it stay in Prism.`)) return;
+  try { await api('DELETE', `/api/setups/${encodeURIComponent(name)}`); toast('Deleted.'); await loadStatus(); renderSetups(); }
+  catch (e) { toast(e.message, true); }
+}
+
+async function sendSetupToGit(name) {
+  try { const r = await api('POST', `/api/setups/${encodeURIComponent(name)}/git`); toast(r.message); loadAudit(); }
+  catch (e) { toast(e.message, true); }
+}
+
+async function pullSetups() {
+  if (!confirm('Pull setups from the repository? Setups here with the same name are replaced.')) return;
+  try { const r = await api('POST', '/api/setups-pull'); toast(`Pulled ${r.names.join(', ')}.`); await loadStatus(); renderSetups(); }
+  catch (e) { toast(e.message, true); }
+}
+
+function exportSetups() {
+  const names = $$('.setup-pick:checked').map((c) => c.value);
+  location.href = `/api/setups-export?names=${encodeURIComponent(names.join(','))}`;
+}
+
+async function importSetups(ev) {
+  const file = ev.target.files[0];
+  ev.target.value = '';
+  if (!file) return;
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  let bin = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  try { const r = await api('POST', '/api/setups-import', { zip: btoa(bin) }); toast(`Imported ${r.names.join(', ')}.`); await loadStatus(); renderSetups(); }
+  catch (e) { toast(e.message, true); }
+}
+
 /* ---------- Settings ---------- */
+function checklist(r) {
+  if (!r?.results?.length) return r?.detail ? `<p class="hint">${esc(r.detail)}</p>` : '';
+  return `<ul class="checklist">${r.results.map((c) => `<li class="${esc(c.status)}"><span class="st">${esc(c.status)}</span><span class="nm">${esc(c.name)}</span><span>${esc(c.detail)}</span></li>`).join('')}</ul>
+    ${r.checked ? `<p class="hint">Checked ${esc(fmtWhen(r.checked))}.</p>` : ''}`;
+}
+
 function renderSettings() {
   $('#key-protection').textContent = state.status?.keys ?? '';
-  $('#pcs').innerHTML = pcs().length ? pcs().map((p) => `
+  $('#pcs').innerHTML = pcs().length ? pcs().map((p) => {
+    const where = p.site ? `${esc(p.site.cluster_name)} / ${esc(p.site.subnet_name)}` : `<span class="small">var file ${esc(p.varFile)}${p.varFileOk ? '' : ' <span class="error">missing</span>'}</span>`;
+    return `
     <tr>
       <td>${esc(p.name)}</td>
       <td class="mono">${esc(p.endpoint || '')}</td>
-      <td class="mono small">${esc(p.varFile)}${p.varFileOk ? '' : ' <span class="error">missing</span>'}</td>
-      <td>${p.hasKey ? 'saved' : '<span class="error">none</span>'}</td>
+      <td>${where}</td>
+      <td><button class="linkish" type="button" data-why="${esc(p.id)}" aria-expanded="false">${readyBadge(p.readiness)}</button></td>
       <td class="act">
-        <button class="btn small" data-test="${esc(p.id)}">Test</button>
+        <button class="btn small" data-check="${esc(p.id)}">Check again</button>
         <button class="btn small" data-edit="${esc(p.id)}">Edit</button>
         <button class="btn small danger" data-remove="${esc(p.id)}">Remove</button>
       </td>
-    </tr>`).join('') : '<tr><td colspan="5" class="hint">None yet. Add one below.</td></tr>';
+    </tr>
+    <tr class="why" data-why-row="${esc(p.id)}" ${p.readiness?.state === 'notready' ? '' : 'hidden'}><td colspan="5">${checklist(p.readiness)}</td></tr>`;
+  }).join('') : '<tr><td colspan="5" class="hint">None yet. Add one below.</td></tr>';
+  const repo = state.status?.setupRepo ?? {};
+  const rf = $('#repo-form');
+  if (document.activeElement?.form !== rf) { rf.url.value = repo.url ?? ''; rf.branch.value = repo.branch ?? 'main'; rf.folder.value = repo.folder ?? ''; }
 }
 
-function editPc(id) {
+const SITE_FIELDS = ['nutanix_endpoint', 'nutanix_port', 'cluster_name', 'subnet_name', 'repo_mirror_url'];
+function fillSite(site) {
+  const f = $('#pc-form');
+  for (const k of SITE_FIELDS) f[k].value = site?.[k] ?? (k === 'nutanix_port' ? 9440 : '');
+  f.ntp_servers.value = (site?.ntp_servers ?? []).join(', ');
+  f.nutanix_insecure.checked = !!site?.nutanix_insecure;
+}
+async function importSite(path) {
+  const r = await api('POST', '/api/pcs/import', { varFile: path });
+  fillSite(r.site);
+}
+
+async function editPc(id) {
   const p = pcs().find((x) => x.id === id);
   const f = $('#pc-form');
-  f.id.value = p.id; f.name.value = p.name; f.varFile.value = p.varFile; f.apiKey.value = '';
+  f.id.value = p.id; f.name.value = p.name; f.apiKey.value = '';
   f.apiKey.placeholder = 'leave empty to keep the saved key';
+  if (p.site) fillSite(p.site);
+  else { f.importPath.value = p.varFile; try { await importSite(p.varFile); } catch (e) { toast(e.message, true); } }
   $('#pc-form-title').textContent = `Change ${p.name}`;
   $('#pc-cancel').hidden = false;
+  f.scrollIntoView({ behavior: 'smooth', block: 'start' });
 }
 function resetPcForm() {
   const f = $('#pc-form');
@@ -263,25 +422,50 @@ function resetPcForm() {
   $('#pc-cancel').hidden = true;
 }
 
+function readyToast(name, r) {
+  if (r.state === 'ready' || r.state === 'warnings') toast(`${name} is ready to build on.`);
+  else toast(`${name} is not ready:\n${(r.results || []).filter((c) => c.status === 'fail').map((c) => `${c.name}: ${c.detail}`).join('\n')}`, true);
+}
+
 async function savePc(ev) {
   ev.preventDefault();
   const f = ev.target;
-  const body = { name: f.name.value, varFile: f.varFile.value, apiKey: f.apiKey.value };
+  const site = Object.fromEntries(SITE_FIELDS.map((k) => [k, f[k].value]));
+  site.nutanix_port = Number(site.nutanix_port) || 9440;
+  site.nutanix_insecure = f.nutanix_insecure.checked;
+  site.ntp_servers = f.ntp_servers.value.split(/[\s,]+/).filter(Boolean);
+  const body = { name: f.name.value, site, apiKey: f.apiKey.value };
+  const btn = $('#pc-save');
+  btn.disabled = true; btn.textContent = 'Checking…';
   try {
     const r = f.id.value ? await api('PUT', `/api/pcs/${encodeURIComponent(f.id.value)}`, body) : await api('POST', '/api/pcs', body);
-    toast('Saved.');
+    readyToast(f.name.value, r.readiness);
     resetPcForm();
     if (!state.pc) state.pc = r.id;
     await loadStatus();
     renderSettings();
   } catch (e) { toast(e.message, true); }
+  btn.disabled = false; btn.textContent = 'Save and check';
 }
 
-async function testPc(id) {
+async function checkPc(id, btn) {
+  const p = pcs().find((x) => x.id === id);
+  btn.disabled = true; btn.textContent = 'Checking…';
   try {
-    const r = await api('POST', `/api/pcs/${encodeURIComponent(id)}/test`);
-    const n = r.result?.length ?? 0;
-    toast(`Connected. ${n} stream${n === 1 ? '' : 's'} on this Prism Central.`);
+    const r = await api('POST', `/api/pcs/${encodeURIComponent(id)}/check`);
+    readyToast(p.name, r.readiness);
+    await loadStatus();
+    renderSettings();
+  } catch (e) { toast(e.message, true); btn.disabled = false; btn.textContent = 'Check again'; }
+}
+
+async function saveRepo(ev) {
+  ev.preventDefault();
+  const f = ev.target;
+  try {
+    await api('PUT', '/api/setup-repo', { url: f.url.value, branch: f.branch.value, folder: f.folder.value });
+    toast(f.url.value ? 'Setup repository saved.' : 'Setup repository cleared.');
+    await loadStatus();
   } catch (e) { toast(e.message, true); }
 }
 
@@ -300,13 +484,36 @@ document.addEventListener('click', (ev) => {
   else if (t.dataset.rollback) rollback(t.dataset.rollback);
   else if (t.dataset.promote) promoteAgain(t.dataset.stream, t.dataset.promote);
   else if (t.dataset.run) openRun(t.dataset.run);
-  else if (t.dataset.test) testPc(t.dataset.test);
+  else if (t.dataset.check) checkPc(t.dataset.check, t);
+  else if (t.dataset.why) {
+    const row = $(`tr[data-why-row="${CSS.escape(t.dataset.why)}"]`);
+    row.hidden = !row.hidden; t.setAttribute('aria-expanded', String(!row.hidden));
+  }
+  else if (t.dataset.setupEdit) { const x = setupByName(t.dataset.setupEdit); openSetup(x, x.name, `Change ${x.name}`); }
+  else if (t.dataset.setupCopy) { const x = setupByName(t.dataset.setupCopy); openSetup({ ...x, name: `${x.name}-copy` }, '', `Copy of ${x.name}`); }
+  else if (t.dataset.setupGit) sendSetupToGit(t.dataset.setupGit);
+  else if (t.dataset.setupDel) deleteSetup(t.dataset.setupDel);
+  else if (t.hasAttribute('data-lv-del')) { t.closest('tr').remove(); setupSummary(); }
   else if (t.dataset.edit) editPc(t.dataset.edit);
   else if (t.dataset.remove) removePc(t.dataset.remove);
 });
 $('#build-form').addEventListener('submit', startBuild);
 $('#pc-form').addEventListener('submit', savePc);
 $('#pc-cancel').addEventListener('click', resetPcForm);
+$('#pc-import').addEventListener('click', async () => {
+  try { await importSite($('#pc-form').importPath.value); toast('Filled in. Check the values, add the name and key, then save.'); }
+  catch (e) { toast(e.message, true); }
+});
+$('#repo-form').addEventListener('submit', saveRepo);
+$('#setup-form').addEventListener('submit', saveSetup);
+$('#setup-form').addEventListener('input', setupSummary);
+$('#setup-cancel').addEventListener('click', () => { $('#setup-form').hidden = true; });
+$('#setup-new').addEventListener('click', newSetup);
+$('#setup-export').addEventListener('click', exportSetups);
+$('#setup-import').addEventListener('change', importSetups);
+$('#setup-pull').addEventListener('click', pullSetups);
+$('#setup-all').addEventListener('change', (ev) => { $$('.setup-pick').forEach((c) => { c.checked = ev.target.checked; }); });
+$('#lv-add').addEventListener('click', () => { $('#lv-rows').insertAdjacentHTML('beforeend', lvRow()); setupSummary(); });
 window.addEventListener('hashchange', showTab);
 setInterval(loadStatus, 15000);
 

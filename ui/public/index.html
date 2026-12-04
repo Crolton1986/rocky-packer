@@ -16,6 +16,7 @@
     <nav class="tabs" aria-label="Sections">
       <a href="#images" data-tab="images">Images</a>
       <a href="#builds" data-tab="builds">Builds</a>
+      <a href="#setups" data-tab="setups">Setups</a>
       <a href="#history" data-tab="history">History</a>
       <a href="#settings" data-tab="settings">Settings</a>
     </nav>
@@ -28,13 +29,14 @@
     <section id="view-images" class="view" hidden>
       <form id="build-form" class="panel build-form">
         <h2>New build</h2>
-        <label>CIS level
-          <select name="cisLevel"><option value="1">Level 1</option><option value="2">Level 2</option></select>
+        <label>Image setup
+          <select name="setup" id="build-setup"></select>
         </label>
         <label class="check"><input type="checkbox" name="noPromote"> Don't tag it latest</label>
         <label class="check"><input type="checkbox" name="keepFailed"> Keep it if verify fails</label>
         <button class="btn primary" type="submit" id="build-start">Build on <span class="pc-name"></span></button>
         <p class="hint">Builds, boots two test VMs, and if both pass tags the image latest. Takes 30 to 60 minutes. One build runs at a time.</p>
+        <p class="ready-line" id="ready-line"></p>
       </form>
       <div id="streams"></div>
     </section>
@@ -53,22 +55,85 @@
       <div class="panel"><h2>Activity</h2><ul id="audit" class="audit"></ul></div>
     </section>
 
+    <section id="view-setups" class="view" hidden>
+      <div class="panel">
+        <div class="panel-head">
+          <h2>Image setups</h2>
+          <div class="row">
+            <button class="btn primary" type="button" id="setup-new">New setup</button>
+            <button class="btn" type="button" id="setup-export">Export zip</button>
+            <label class="btn file-btn">Import zip<input type="file" id="setup-import" accept=".zip,application/zip" hidden></label>
+            <button class="btn" type="button" id="setup-pull">Pull from git</button>
+          </div>
+        </div>
+        <p class="hint">What an image is: its stream, CIS level, sizes and disk layout. No Prism Central settings, so one setup builds on any of them and is safe to share as a zip or in git.</p>
+        <table class="setups"><thead><tr><th><input type="checkbox" id="setup-all" aria-label="Select all"></th><th>Name</th><th>Stream</th><th>CIS</th><th>Disk</th><th>Description</th><th></th></tr></thead><tbody id="setups"></tbody></table>
+      </div>
+      <form id="setup-form" class="panel setup-form" hidden>
+        <h2 id="setup-form-title">New setup</h2>
+        <input type="hidden" name="oldName">
+        <label>Name <input name="name" required maxlength="40" pattern="[a-z0-9][a-z0-9-]*" placeholder="rocky10-cis-l1"></label>
+        <label class="wide">Description <input name="description" maxlength="200" placeholder="what this image is for"></label>
+        <label>Stream <input name="image_stream" required maxlength="48"></label>
+        <label>CIS level <select name="cis_level"><option value="1">Level 1</option><option value="2">Level 2</option></select></label>
+        <label class="wide">Image name <input name="image_name" required maxlength="80"></label>
+        <label>Boot <select name="boot_type"><option value="uefi">UEFI</option><option value="secure_boot">Secure Boot</option><option value="legacy">Legacy BIOS</option></select></label>
+        <label>Build VM CPUs <input name="cpu" type="number" min="1" max="64" required></label>
+        <label>Build VM memory (MB) <input name="memory_mb" type="number" min="1024" max="262144" step="512" required></label>
+        <label>Disk (GB) <input name="disk_size_gb" type="number" min="20" max="2048" required></label>
+        <label class="check"><input type="checkbox" name="enable_hooks"> Run hooks/*.sh before hardening</label>
+        <label class="check"><input type="checkbox" name="force_deregister"> Replace an image with the same name</label>
+        <div class="wide">
+          <h3>Filesystems</h3>
+          <table class="lv"><thead><tr><th>Mount</th><th>Size (GB)</th><th>Options</th><th></th></tr></thead><tbody id="lv-rows"></tbody></table>
+          <button class="btn small" type="button" id="lv-add">Add filesystem</button>
+          <p class="hint" id="setup-summary"></p>
+        </div>
+        <div class="row wide">
+          <button class="btn primary" type="submit">Save</button>
+          <button class="btn" type="button" id="setup-cancel">Cancel</button>
+        </div>
+      </form>
+    </section>
+
+    <section id="view-history" class="view" hidden>
+      <div class="panel"><h2>Activity</h2><ul id="audit" class="audit"></ul></div>
+    </section>
+
     <section id="view-settings" class="view" hidden>
       <div class="panel">
         <h2>Prism Centrals</h2>
-        <p class="hint">Each one needs the var file you build with (it names the Prism Central, cluster and subnet) and an API key for a service account that can build images and change categories. Keys are stored encrypted: <span id="key-protection"></span>.</p>
-        <table class="pcs"><thead><tr><th>Name</th><th>Prism Central</th><th>Var file</th><th>API key</th><th></th></tr></thead><tbody id="pcs"></tbody></table>
+        <p class="hint">Each one is an environment: where to build (Prism Central, cluster, subnet) and an API key for a service account that can build images and change categories. Saving checks it is ready to build on; builds use that result until something changes. Keys are stored encrypted: <span id="key-protection"></span>.</p>
+        <table class="pcs"><thead><tr><th>Name</th><th>Prism Central</th><th>Cluster / subnet</th><th>Ready</th><th></th></tr></thead><tbody id="pcs"></tbody></table>
       </div>
       <form id="pc-form" class="panel pc-form">
         <h2 id="pc-form-title">Add a Prism Central</h2>
         <input type="hidden" name="id">
+        <div class="import wide">
+          <label>Fill in from an existing var file <input name="importPath" placeholder="/path/to/site.pkrvars.hcl"></label>
+          <button class="btn" type="button" id="pc-import">Fill in</button>
+        </div>
         <label>Name <input name="name" required maxlength="40" placeholder="pc-east"></label>
-        <label>Var file <input name="varFile" required placeholder="/path/to/site.pkrvars.hcl"></label>
+        <label>Prism Central address <input name="nutanix_endpoint" required placeholder="pc.example.internal"></label>
+        <label>Port <input name="nutanix_port" type="number" min="1" max="65535" value="9440"></label>
+        <label>Cluster <input name="cluster_name" required placeholder="as Prism shows it"></label>
+        <label>Subnet <input name="subnet_name" required placeholder="needs DHCP or IPAM"></label>
         <label>API key <input name="apiKey" type="password" autocomplete="off" placeholder="paste the key"></label>
-        <div class="row">
-          <button class="btn primary" type="submit">Save</button>
+        <label>Mirror (optional) <input name="repo_mirror_url" placeholder="https://mirror.example.internal/rocky"></label>
+        <label>NTP servers (optional) <input name="ntp_servers" placeholder="ntp1.example.internal, ntp2.example.internal"></label>
+        <label class="check"><input type="checkbox" name="nutanix_insecure"> Self-signed certificate (skip TLS check)</label>
+        <div class="row wide">
+          <button class="btn primary" type="submit" id="pc-save">Save and check</button>
           <button class="btn" type="button" id="pc-cancel" hidden>Cancel</button>
         </div>
+      </form>
+      <form id="repo-form" class="panel pc-form">
+        <h2>Setup repository</h2>
+        <p class="hint wide">Optional. A git repository for image setups only ("Send to git" on Setups). Uses your own git sign-in (SSH key or credential helper); this app stores no token.</p>
+        <label class="wide">Repository <input name="url" placeholder="git@git.example.internal:team/image-setups.git"></label>
+        <label>Branch <input name="branch" placeholder="main"></label>
+        <label>Folder <input name="folder" placeholder="setups"></label>
+        <div class="row wide"><button class="btn" type="submit">Save</button></div>
       </form>
     </section>
   </main>
