@@ -9,12 +9,23 @@ Set-StrictMode -Version Latest
 $script:DataDir = $env:IMAGEUI_DATA
 $script:NameRe = '^[a-z0-9][a-z0-9-]{0,39}$'
 $script:BootTypes = 'legacy', 'uefi', 'secure_boot'
-$script:SetupKeys = 'image_stream', 'cis_level', 'image_name', 'force_deregister', 'cpu', 'memory_mb', 'disk_size_gb',
+$script:SetupKeys = 'distro', 'repo_mirror_url', 'image_stream', 'cis_level', 'image_name', 'force_deregister', 'cpu', 'memory_mb', 'disk_size_gb',
   'boot_type', 'enable_hooks', 'lv_layout'
 # Keys a setup must not carry: site data, credentials, and what the build scripts set.
 $script:ForbiddenKeys = 'nutanix_endpoint', 'nutanix_port', 'nutanix_insecure', 'nutanix_username', 'nutanix_password',
-  'cluster_name', 'subnet_name', 'repo_mirror_url', 'ntp_servers', 'ssh_private_key_file', 'ssh_public_key', 'output_dir',
+  'cluster_name', 'subnet_name', 'ntp_servers', 'ssh_private_key_file', 'ssh_public_key', 'output_dir',
   'base_image_url', 'base_image_sha256', 'os_minor', 'rocky_minor', 'image_date', 'image_time'
+
+# The distros a setup can pick (distros/*.json, README "Distros"). Unsupported ones are listed
+# so the form can show them, but a setup can't use them yet.
+function Get-UiDistros {
+  @(Get-ChildItem (Join-Path $env:IMAGEUI_ROOT 'distros') -Filter '*.json' -File | Sort-Object Name | ForEach-Object {
+      $d = Get-Content -LiteralPath $_.FullName -Raw | ConvertFrom-Json -AsHashtable
+      # Indexers, not properties: placeholder files lack most fields and strict mode would throw.
+      [ordered]@{ id = $d['id']; label = $d['label']; supported = [bool]$d['supported']; stream = $d['stream']; image_name = $d['image_name']
+        mirror_of = if ($d['repo']) { $d['repo']['mirror_of'] } else { $null } }
+    })
+}
 
 function Initialize-UiSetups([Parameter(Mandatory)][string]$DataDir) { $script:DataDir = $DataDir }
 function Get-UiSetupDir {
@@ -24,7 +35,7 @@ function Get-UiSetupDir {
 }
 
 function New-UiSetupDefaults {
-  [ordered]@{ name = ''; description = ''; image_stream = 'rocky10-cis-l{level}'; cis_level = 1
+  [ordered]@{ name = ''; description = ''; distro = 'rocky10'; repo_mirror_url = ''; image_stream = 'rocky10-cis-l{level}'; cis_level = 1
     image_name = 'rocky-{minor}-cis-l{level}-{date}-{time}'; force_deregister = $false; cpu = 2; memory_mb = 4096
     disk_size_gb = 40; boot_type = 'uefi'; enable_hooks = $false
     lv_layout = @(
@@ -43,8 +54,17 @@ function Get-UiSetupStream($Setup) { "$($Setup.image_stream)".Replace('{level}',
 function Assert-UiSetup($In) {
   $g = { param($k) if ($In -is [System.Collections.IDictionary]) { $In[$k] } elseif ($In.PSObject.Properties[$k]) { $In.$k } else { $null } }
   $d = New-UiSetupDefaults
+  # Stream and image name default to the chosen distro's, not Rocky 10's.
+  $distro = "$(& $g 'distro')".Trim()
+  if (-not $distro) { $distro = $d.distro }
+  $def = Get-UiDistros | Where-Object { $_.id -ceq $distro }
+  if (-not $def) { throw "Distro: one of $((Get-UiDistros).id -join ', ')." }
+  if (-not $def.supported) { throw "$($def.label) is not built yet (README, ""Distros""). Pick another distro." }
+  $d.distro = $distro; $d.image_stream = $def.stream; $d.image_name = $def.image_name
   $s = [ordered]@{}
   foreach ($k in $d.Keys) { $v = & $g $k; $s[$k] = if ($null -eq $v -or "$v" -eq '') { $d[$k] } else { $v } }
+  $s.repo_mirror_url = "$($s.repo_mirror_url)".Trim()
+  if ($s.repo_mirror_url -and $s.repo_mirror_url -notmatch '^https?://[^\s"\\]+$') { throw 'Mirror: an http(s) URL, or empty.' }
   if ($null -ne (& $g 'description')) { $s.description = "$(& $g 'description')" }
   $s.name = "$($s.name)".Trim().ToLowerInvariant()
   if ($s.name -notmatch $script:NameRe) { throw 'Setup name: lowercase letters, digits and dashes, up to 40 characters.' }
@@ -101,6 +121,9 @@ function ConvertTo-UiSetupHcl($S) {
   $b = { param($v) if ($v) { 'true' } else { 'false' } }
   $lines = @("# Image setup ""$($S.name)"", written by the rocky-packer local UI. No site data.")
   if ($S.description) { $lines += "# description: $($S.description)" }
+  $lines += "distro           = $(& $q $S.distro)"
+  # Left out when empty, so a mirror in an older environment file still applies.
+  if ($S.repo_mirror_url) { $lines += "repo_mirror_url  = $(& $q $S.repo_mirror_url)" }
   $lines += "image_stream     = $(& $q $S.image_stream)", "cis_level        = $($S.cis_level)",
     "image_name       = $(& $q $S.image_name)", "force_deregister = $(& $b $S.force_deregister)",
     "cpu              = $($S.cpu)", "memory_mb        = $($S.memory_mb)", "disk_size_gb     = $($S.disk_size_gb)",
@@ -313,6 +336,6 @@ function Import-UiSetupsFromGit {
   @{ names = $names }
 }
 
-Export-ModuleMember -Function Initialize-UiSetups, New-UiSetupDefaults, Get-UiSetupStream, Assert-UiSetup, Get-UiSetups,
+Export-ModuleMember -Function Initialize-UiSetups, Get-UiDistros, New-UiSetupDefaults, Get-UiSetupStream, Assert-UiSetup, Get-UiSetups,
   Get-UiSetup, Get-UiSetupFile, Get-UiSetupStreams, Save-UiSetup, Remove-UiSetup, Export-UiSetups, Import-UiSetups,
   Get-UiSetupRepo, Set-UiSetupRepo, Send-UiSetupToGit, Import-UiSetupsFromGit

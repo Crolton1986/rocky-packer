@@ -66,14 +66,16 @@
             <button class="btn" type="button" id="setup-pull">Pull from git</button>
           </div>
         </div>
-        <p class="hint">What an image is: its stream, CIS level, sizes and disk layout. No Prism Central settings, so one setup builds on any of them and is safe to share as a zip or in git.</p>
-        <table class="setups"><thead><tr><th><input type="checkbox" id="setup-all" aria-label="Select all"></th><th>Name</th><th>Stream</th><th>CIS</th><th>Disk</th><th>Description</th><th></th></tr></thead><tbody id="setups"></tbody></table>
+        <p class="hint">What an image is: its distro and package mirror, stream, CIS level, sizes and disk layout. No Prism Central settings, so one setup builds on any of them and is safe to share as a zip or in git.</p>
+        <table class="setups"><thead><tr><th><input type="checkbox" id="setup-all" aria-label="Select all"></th><th>Name</th><th>Distro</th><th>Stream</th><th>CIS</th><th>Disk</th><th>Description</th><th></th></tr></thead><tbody id="setups"></tbody></table>
       </div>
       <form id="setup-form" class="panel setup-form" hidden>
         <h2 id="setup-form-title">New setup</h2>
         <input type="hidden" name="oldName">
         <label>Name <input name="name" required maxlength="40" pattern="[a-z0-9][a-z0-9-]*" placeholder="rocky10-cis-l1"></label>
         <label class="wide">Description <input name="description" maxlength="200" placeholder="what this image is for"></label>
+        <label>Distro <select name="distro" id="setup-distro"></select></label>
+        <label class="wide">Package mirror (optional) <input name="repo_mirror_url" maxlength="200" id="setup-mirror"></label>
         <label>Stream <input name="image_stream" required maxlength="48"></label>
         <label>CIS level <select name="cis_level"><option value="1">Level 1</option><option value="2">Level 2</option></select></label>
         <label class="wide">Image name <input name="image_name" required maxlength="80"></label>
@@ -119,9 +121,9 @@
         <label>Cluster <input name="cluster_name" required placeholder="as Prism shows it"></label>
         <label>Subnet <input name="subnet_name" required placeholder="needs DHCP or IPAM"></label>
         <label>API key <input name="apiKey" type="password" autocomplete="off" placeholder="paste the key"></label>
-        <label>Mirror (optional) <input name="repo_mirror_url" placeholder="https://mirror.example.internal/rocky"></label>
         <label>NTP servers (optional) <input name="ntp_servers" placeholder="ntp1.example.internal, ntp2.example.internal"></label>
         <label class="check"><input type="checkbox" name="nutanix_insecure"> Self-signed certificate (skip TLS check)</label>
+        <p class="hint wide warn" id="pc-mirror-note" hidden></p>
         <div class="row wide">
           <button class="btn primary" type="submit" id="pc-save">Save and check</button>
           <button class="btn" type="button" id="pc-cancel" hidden>Cancel</button>

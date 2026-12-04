@@ -268,11 +268,11 @@ function renderSetups() {
   const repo = state.status?.setupRepo;
   $('#setup-pull').hidden = !repo?.url;
   $('#setups').innerHTML = setups().length ? setups().map((x) => x.error ? `
-    <tr><td></td><td class="mono">${esc(x.name)}</td><td colspan="4" class="error">${esc(x.error)}</td>
+    <tr><td></td><td class="mono">${esc(x.name)}</td><td colspan="5" class="error">${esc(x.error)}</td>
       <td class="act"><button class="btn small danger" data-setup-del="${esc(x.name)}">Delete</button></td></tr>` : `
     <tr>
       <td><input type="checkbox" class="setup-pick" value="${esc(x.name)}" aria-label="Select ${esc(x.name)}"></td>
-      <td class="mono">${esc(x.name)}</td><td class="mono">${esc(x.stream)}</td><td>${esc(x.cis_level)}</td>
+      <td class="mono">${esc(x.name)}</td><td>${esc(distroLabel(x.distro))}</td><td class="mono">${esc(x.stream)}</td><td>${esc(x.cis_level)}</td>
       <td>${esc(x.disk_size_gb)} GB</td><td>${esc(x.description)}</td>
       <td class="act">
         <button class="btn small" data-setup-edit="${esc(x.name)}">Edit</button>
@@ -280,7 +280,29 @@ function renderSetups() {
         ${repo?.url ? `<button class="btn small" data-setup-git="${esc(x.name)}">Send to git</button>` : ''}
         <button class="btn small danger" data-setup-del="${esc(x.name)}">Delete</button>
       </td>
-    </tr>`).join('') : '<tr><td colspan="7" class="hint">No setups yet. "New setup" starts from the defaults (Rocky 10, CIS level 1).</td></tr>';
+    </tr>`).join('') : '<tr><td colspan="8" class="hint">No setups yet. "New setup" starts from the defaults (Rocky 10, CIS level 1).</td></tr>';
+}
+
+const distros = () => state.status?.distros ?? [];
+const distroById = (id) => distros().find((d) => d.id === id);
+const distroLabel = (id) => distroById(id)?.label ?? id;
+// Distros without a build path yet are listed, but can't be picked.
+function fillDistros(current) {
+  $('#setup-distro').innerHTML = distros().map((d) =>
+    `<option value="${esc(d.id)}" ${d.supported ? '' : 'disabled'} ${d.id === current ? 'selected' : ''}>${esc(d.label)}${d.supported ? '' : ' (not built yet)'}</option>`).join('');
+  distroChanged();
+}
+// Stream and image name follow the distro while they still hold the previous distro's defaults.
+function distroChanged() {
+  const f = $('#setup-form');
+  const now = distroById(f.distro.value);
+  const before = distroById(f.dataset.distro);
+  if (now && before && now !== before) {
+    if (f.image_stream.value === before.stream) f.image_stream.value = now.stream;
+    if (f.image_name.value === before.image_name) f.image_name.value = now.image_name;
+  }
+  f.dataset.distro = f.distro.value;
+  $('#setup-mirror').placeholder = now?.mirror_of ? `empty uses the public repos; a mirror of ${now.mirror_of}` : 'empty uses the public repos';
 }
 
 function lvRow(r = { mount: '', size_gb: '', options: 'nodev,nosuid' }) {
@@ -299,7 +321,9 @@ function openSetup(data, oldName, title) {
   const f = $('#setup-form');
   f.hidden = false;
   f.oldName.value = oldName || '';
-  for (const k of ['name', 'description', 'image_stream', 'cis_level', 'image_name', 'boot_type', 'cpu', 'memory_mb', 'disk_size_gb']) f[k].value = data[k] ?? '';
+  for (const k of ['name', 'description', 'repo_mirror_url', 'image_stream', 'cis_level', 'image_name', 'boot_type', 'cpu', 'memory_mb', 'disk_size_gb']) f[k].value = data[k] ?? '';
+  f.dataset.distro = '';
+  fillDistros(data.distro || 'rocky10');
   f.enable_hooks.checked = !!data.enable_hooks;
   f.force_deregister.checked = !!data.force_deregister;
   $('#lv-rows').innerHTML = (data.lv_layout || []).map(lvRow).join('');
@@ -314,7 +338,7 @@ async function saveSetup(ev) {
   ev.preventDefault();
   const f = ev.target;
   const body = {
-    name: f.name.value, description: f.description.value, image_stream: f.image_stream.value, cis_level: Number(f.cis_level.value),
+    name: f.name.value, description: f.description.value, distro: f.distro.value, repo_mirror_url: f.repo_mirror_url.value, image_stream: f.image_stream.value, cis_level: Number(f.cis_level.value),
     image_name: f.image_name.value, boot_type: f.boot_type.value, cpu: Number(f.cpu.value), memory_mb: Number(f.memory_mb.value),
     disk_size_gb: Number(f.disk_size_gb.value), enable_hooks: f.enable_hooks.checked, force_deregister: f.force_deregister.checked,
     lv_layout: $$('#lv-rows tr').map((tr) => ({ mount: $('.lv-mount', tr).value, size_gb: Number($('.lv-size', tr).value), options: $('.lv-opts', tr).value })),
@@ -392,12 +416,17 @@ function renderSettings() {
   if (document.activeElement?.form !== rf) { rf.url.value = repo.url ?? ''; rf.branch.value = repo.branch ?? 'main'; rf.folder.value = repo.folder ?? ''; }
 }
 
-const SITE_FIELDS = ['nutanix_endpoint', 'nutanix_port', 'cluster_name', 'subnet_name', 'repo_mirror_url'];
+const SITE_FIELDS = ['nutanix_endpoint', 'nutanix_port', 'cluster_name', 'subnet_name'];
 function fillSite(site) {
   const f = $('#pc-form');
   for (const k of SITE_FIELDS) f[k].value = site?.[k] ?? (k === 'nutanix_port' ? 9440 : '');
   f.ntp_servers.value = (site?.ntp_servers ?? []).join(', ');
   f.nutanix_insecure.checked = !!site?.nutanix_insecure;
+  // Mirrors moved to image setups: say where one found here should go.
+  const mirror = site?.repo_mirror_url || site?.mirror;
+  const note = $('#pc-mirror-note');
+  note.hidden = !mirror;
+  note.textContent = mirror ? `This has a package mirror (${mirror}). Mirrors now belong to image setups, since one serves one distro: add it to your setups on the Setups tab.${site?.repo_mirror_url ? ' Builds keep using it until you save this environment.' : ''}` : '';
 }
 async function importSite(path) {
   const r = await api('POST', '/api/pcs/import', { varFile: path });
@@ -417,7 +446,7 @@ async function editPc(id) {
 }
 function resetPcForm() {
   const f = $('#pc-form');
-  f.reset(); f.id.value = ''; f.apiKey.placeholder = 'paste the key';
+  f.reset(); f.id.value = ''; $('#pc-mirror-note').hidden = true; f.apiKey.placeholder = 'paste the key';
   $('#pc-form-title').textContent = 'Add a Prism Central';
   $('#pc-cancel').hidden = true;
 }
@@ -507,6 +536,7 @@ $('#pc-import').addEventListener('click', async () => {
 $('#repo-form').addEventListener('submit', saveRepo);
 $('#setup-form').addEventListener('submit', saveSetup);
 $('#setup-form').addEventListener('input', setupSummary);
+$('#setup-distro').addEventListener('change', distroChanged);
 $('#setup-cancel').addEventListener('click', () => { $('#setup-form').hidden = true; });
 $('#setup-new').addEventListener('click', newSetup);
 $('#setup-export').addEventListener('click', exportSetups);

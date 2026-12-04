@@ -27,10 +27,11 @@ nutanix_endpoint = "pc.example.invalid"
 cluster_name     = "cluster-01"
 subnet_name      = "build-subnet"
 ntp_servers      = ["ntp1.example.invalid", "ntp2.example.invalid"]
+repo_mirror_url  = "https://mirror.example.invalid/rocky"
 EOF
 SITE='{"nutanix_endpoint":"pc.example.invalid","nutanix_port":9440,"cluster_name":"cluster-01","subnet_name":"build-subnet"}'
 BADSITE='{"nutanix_endpoint":"pc.example.invalid","cluster_name":"cluster-99","subnet_name":"build-subnet"}'
-L1='{"name":"rocky-l1","description":"CIS level 1","image_stream":"rocky10-cis-l{level}","cis_level":1}'
+L1='{"name":"rocky-l1","description":"CIS level 1","distro":"rocky10","repo_mirror_url":"https://mirror.example.invalid/rocky","image_stream":"rocky10-cis-l{level}","cis_level":1}'
 git init -q --bare "$WORK/setups.git"
 start_mock '{"categories": [], "images": []}'
 port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
@@ -62,12 +63,17 @@ is "foreign Host header refused" 403 "$(curl -s -o /dev/null -w '%{http_code}' -
 
 is "import site settings from a var file" "pc.example.invalid cluster-01 2" \
   "$(post POST /api/pcs/import "{\"varFile\":\"$WORK/site.pkrvars.hcl\"}" >/dev/null; body .site.nutanix_endpoint) $(body .site.cluster_name) $(body '.site.ntp_servers | length')"
+is "imported mirror is not a site setting, but is reported" "null https://mirror.example.invalid/rocky" "$(body .site.repo_mirror_url) $(body .site.mirror)"
 is "site settings are checked" 400 "$(post POST /api/pcs '{"name":"bad","site":{"nutanix_endpoint":"pc example","cluster_name":"c","subnet_name":"s"},"apiKey":"k"}')"
 
 # Image setups
 is "setup saved" 200 "$(post POST /api/setups "$L1")"
 is "setup file holds no site data" "0 1" \
   "$(grep -c 'nutanix\|cluster\|subnet' "$WORK/uidata/setups/rocky-l1.pkrvars.hcl") $(grep -c '^cis_level        = 1' "$WORK/uidata/setups/rocky-l1.pkrvars.hcl")"
+is "setup file holds the distro and its mirror" "1 1" \
+  "$(grep -c '^distro           = "rocky10"' "$WORK/uidata/setups/rocky-l1.pkrvars.hcl") $(grep -c '^repo_mirror_url  = "https://mirror.example.invalid/rocky"' "$WORK/uidata/setups/rocky-l1.pkrvars.hcl")"
+is "a distro not built yet refused" "400 1" "$(post POST /api/setups '{"name":"ubu","distro":"ubuntu2404"}') $(body .error | grep -c 'not built yet')"
+is "an unknown distro refused" 400 "$(post POST /api/setups '{"name":"nope","distro":"plan9"}')"
 is "duplicate setup refused" 400 "$(post POST /api/setups "$L1")"
 is "disk too small refused" 400 "$(post POST /api/setups '{"name":"tiny","disk_size_gb":20}')"
 is "says why" 1 "$(body .error | grep -c 'too small')"
@@ -75,6 +81,8 @@ is "parent filesystem must come first" 400 "$(post POST /api/setups '{"name":"or
 is "hooks ticked with no hooks/*.sh refused" "400 1" "$(post POST /api/setups '{"name":"hooked","enable_hooks":true}') $(body .error | grep -c 'no \*.sh files')"
 is "second setup (level 2)" 200 "$(post POST /api/setups '{"name":"rocky-l2","cis_level":2,"disk_size_gb":60}')"
 get /api/status >/dev/null
+is "status lists the distros, unsupported ones marked" "rocky10 true ubuntu2404 false" \
+  "$(body '.distros[] | select(.id == "rocky10") | "\(.id) \(.supported)"') $(body '.distros[] | select(.id == "ubuntu2404") | "\(.id) \(.supported)"')"
 is "status lists setups with their streams" "rocky-l1 rocky10-cis-l1 rocky10-cis-l2" "$(body '.setups[0].name') $(body '.setups[0].stream') $(body '.setups[1].stream')"
 is "rename a setup" 200 "$(post PUT /api/setups/rocky-l2 '{"name":"rocky-level2","cis_level":2,"disk_size_gb":60}')"
 is "renamed file moved" "no yes" "$([[ -f $WORK/uidata/setups/rocky-l2.pkrvars.hcl ]] && echo yes || echo no) $([[ -f $WORK/uidata/setups/rocky-level2.pkrvars.hcl ]] && echo yes)"
@@ -106,7 +114,7 @@ is "says so" 1 "$(body .error | grep -c 'not ready')"
 is "fix the cluster" 200 "$(post PUT /api/pcs/pc-a "{\"name\":\"PC A\",\"site\":$SITE,\"apiKey\":\"\"}")"
 is "now ready, setups' categories created" "ready 2" \
   "$(body .readiness.state) $(curl -fs "$NUTANIX_API_BASE/mock/state" | jq '[.categories[] | select(.key == "image-stream")] | length')"
-is "environment file written, no key in it" "1 0" "$(grep -c 'cluster-01' "$WORK/uidata/env/pc-a.pkrvars.hcl") $(grep -c test-key "$WORK/uidata/env/pc-a.pkrvars.hcl")"
+is "environment file written, no key or mirror in it" "1 0 0" "$(grep -c 'cluster-01' "$WORK/uidata/env/pc-a.pkrvars.hcl") $(grep -c test-key "$WORK/uidata/env/pc-a.pkrvars.hcl") $(grep -c repo_mirror_url "$WORK/uidata/env/pc-a.pkrvars.hcl")"
 is "ready mark in its output folder" 1 "$(find "$WORK/output/pc-a/.ready" -name '*.json' | wc -l | tr -d ' ')"
 is "duplicate name refused" 400 "$(post POST /api/pcs "{\"name\":\"PC A\",\"site\":$SITE,\"apiKey\":\"x\"}")"
 is "key stored encrypted, not in plain text" "yes 0" \

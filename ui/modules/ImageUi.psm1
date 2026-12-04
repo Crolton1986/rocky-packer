@@ -53,7 +53,8 @@ function Get-UiPc([string]$Id) {
 
 # Site settings of an environment: the Prism Central half of a var file. An image setup may
 # not set these (Setups.psm1), so a build's environment file + setup file never disagree.
-$script:SiteKeys = 'nutanix_endpoint', 'nutanix_port', 'nutanix_insecure', 'cluster_name', 'subnet_name', 'repo_mirror_url', 'ntp_servers'
+# The package mirror is not one of them: it serves one distro, so it belongs to the image setup.
+$script:SiteKeys = 'nutanix_endpoint', 'nutanix_port', 'nutanix_insecure', 'cluster_name', 'subnet_name', 'ntp_servers'
 function Get-UiSiteKeys { $script:SiteKeys }
 
 # The var file a build passes first: written from the saved site settings, or (Prism Centrals
@@ -74,7 +75,9 @@ function Write-UiEnvFile($Pc) {
     "nutanix_endpoint = $(& $q $s.nutanix_endpoint)", "nutanix_port     = $([int]$s.nutanix_port)",
     "nutanix_insecure = $(if ($s.nutanix_insecure) { 'true' } else { 'false' })",
     "cluster_name     = $(& $q $s.cluster_name)", "subnet_name      = $(& $q $s.subnet_name)")
-  if ($s.repo_mirror_url) { $lines += "repo_mirror_url  = $(& $q $s.repo_mirror_url)" }
+  # Saved before mirrors moved to setups: still written, so builds keep using it until the
+  # environment is saved again (Settings says so). A setup's mirror wins, as the later file.
+  if ($s.Contains('repo_mirror_url') -and $s.repo_mirror_url) { $lines += "repo_mirror_url  = $(& $q $s.repo_mirror_url)" }
   if (@($s.ntp_servers).Count) { $lines += 'ntp_servers      = [' + ((@($s.ntp_servers) | ForEach-Object { & $q $_ }) -join ', ') + ']' }
   Set-Content -LiteralPath (Join-Path $dir "$($Pc.id).pkrvars.hcl") -Value $lines -Encoding utf8
 }
@@ -92,7 +95,9 @@ function Read-UiSiteFromVarFile([string]$VarFile) {
   $port = Get-IcVarValue $VarFile 'nutanix_port'
   [ordered]@{ nutanix_endpoint = "$(Get-IcVarValue $VarFile 'nutanix_endpoint')"; nutanix_port = if ($port) { [int]$port } else { 9440 }
     nutanix_insecure = (Get-IcVarValue $VarFile 'nutanix_insecure') -eq 'true'; cluster_name = "$(Get-IcVarValue $VarFile 'cluster_name')"
-    subnet_name = "$(Get-IcVarValue $VarFile 'subnet_name')"; repo_mirror_url = "$(Get-IcVarValue $VarFile 'repo_mirror_url')"; ntp_servers = $ntp }
+    subnet_name = "$(Get-IcVarValue $VarFile 'subnet_name')"; ntp_servers = $ntp
+    # Not a site setting any more; returned so the form can say to put it in a setup.
+    mirror = "$(Get-IcVarValue $VarFile 'repo_mirror_url')" }
 }
 
 function Assert-UiSite($Site) {
@@ -101,7 +106,7 @@ function Assert-UiSite($Site) {
   $s = [ordered]@{
     nutanix_endpoint = "$(& $g 'nutanix_endpoint')".Trim(); nutanix_port = "$(& $g 'nutanix_port')".Trim()
     nutanix_insecure = [bool](& $g 'nutanix_insecure'); cluster_name = "$(& $g 'cluster_name')".Trim()
-    subnet_name = "$(& $g 'subnet_name')".Trim(); repo_mirror_url = "$(& $g 'repo_mirror_url')".Trim()
+    subnet_name = "$(& $g 'subnet_name')".Trim()
     ntp_servers = @(@(& $g 'ntp_servers') | ForEach-Object { "$_" -split '[,\s]+' } | Where-Object { $_ })
   }
   if ($s.nutanix_endpoint -notmatch '^[A-Za-z0-9][A-Za-z0-9.:\[\]-]{0,252}$') { throw 'Prism Central address: a host name or IP address.' }
@@ -112,7 +117,6 @@ function Assert-UiSite($Site) {
     if (-not $s[$k]) { throw "$($k -replace '_', ' ') is required: the name as Prism Central shows it." }
     if ($s[$k] -match '["\\\r\n]' -or $s[$k].Length -gt 80) { throw "$($k -replace '_', ' '): no quotes or backslashes, up to 80 characters." }
   }
-  if ($s.repo_mirror_url -and $s.repo_mirror_url -notmatch '^https?://[^\s"\\]+$') { throw 'Mirror: an http(s) URL, or empty.' }
   foreach ($n in $s.ntp_servers) { if ($n -notmatch '^[A-Za-z0-9.:-]+$') { throw "NTP server '$n' is not a host name or IP address." } }
   $s
 }

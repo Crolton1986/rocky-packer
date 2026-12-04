@@ -258,7 +258,8 @@ mix. Only one build runs at a time, because builds share `.tools/` and Packer's 
 
 Environments and image setups are separate var files. The environment file (written from the
 Settings form to `ui/data/env/<id>.pkrvars.hcl`) holds the site half; a setup holds only image
-variables and is refused if it sets a site key, a credential, or anything the build scripts
+variables, including the distro and its package mirror (a mirror serves one distro, so it
+can't be a site setting), and is refused if it sets a site key, a credential, or anything the build scripts
 pass themselves (base image, dates). That split is what makes a setup safe to zip or push to
 git, and it keeps the readiness mark valid for every setup: the mark's hash covers only site
 values and the key, so building another setup on a ready environment needs no new check, just

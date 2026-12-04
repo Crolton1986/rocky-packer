@@ -217,9 +217,11 @@ Other modes:
 | `--lint` | `-Lint` | Format and validation checks only |
 
 You can split the settings file in two, the Prism Central part (endpoint, cluster, subnet,
-mirror, NTP) and the image part (stream, CIS level, sizes, disk layout), and pass both:
+NTP) and the image part (distro, package mirror, stream, CIS level, sizes, disk layout), and
+pass both:
 `-var-file env.pkrvars.hcl -var-file setup.pkrvars.hcl` (Windows:
-`-VarFile .\env.pkrvars.hcl, .\setup.pkrvars.hcl`). A value in the later file wins. The
+`-VarFile ".\env.pkrvars.hcl,.\setup.pkrvars.hcl"`, one `-VarFile`, since PowerShell refuses
+it twice). A value in the later file wins. The
 [local web UI](#local-web-ui) keeps them this way.
 
 ### Output
@@ -388,13 +390,18 @@ Windows and `build.sh` elsewhere, so the build requirements above still apply.
 
 The UI keeps two things apart:
 
-- **Prism Centrals** (Settings) are where you build: address, cluster, subnet, optional mirror
-  and NTP servers, and an API key. "Fill in" copies these from an existing var file. Saving
+- **Prism Centrals** (Settings) are where you build: address, cluster, subnet, optional NTP
+  servers, and an API key. "Fill in" copies these from an existing var file. Saving
   runs the [readiness check](#ready-to-build) and shows each line of it; the badge says Ready
   or Not ready. Builds reuse a passing check until the settings or the key change or a build
   fails, then check again on their own. "Check again" runs it now.
-- **Image setups** (Setups) are what you build: stream, CIS level, image name, build VM size,
-  disk size, the separate filesystems, hooks. They hold no Prism Central settings, so one setup
+- **Image setups** (Setups) are what you build: [distro](#distros), optional package mirror,
+  stream, CIS level, image name, build VM size, disk size, the separate filesystems, hooks.
+  The mirror lives here because a mirror serves one distro. Changing the distro also changes
+  the stream and image name while they still hold the old distro's defaults. Distros without
+  a build path yet show in the list but can't be picked. A Prism Central saved with a mirror
+  before this keeps passing it to builds (a setup's mirror wins) until it is saved again;
+  Settings says to move it. They hold no Prism Central settings, so one setup
   builds on either Prism Central. The form checks what Packer would reject (and that the disk
   fits the filesystems) before you save.
 
@@ -452,7 +459,7 @@ username `X-ntnx-api-key` and the key as the password, which is how the Nutanix 
 | `distro` | `rocky10` | Which distro to build, see [Distros](#distros) |
 | `cis_level` | `1` | CIS Server level, `1` or `2` |
 | `ntp_servers` | `[]` | chrony servers; empty keeps the Rocky pool |
-| `repo_mirror_url` | `""` | Mirror equivalent to `https://dl.rockylinux.org/pub/rocky` |
+| `repo_mirror_url` | `""` | Mirror of the distro's repos (Rocky 10: of `https://dl.rockylinux.org/pub/rocky`); belongs with the image setup |
 | `disk_size_gb` | `40` | Image disk size; must hold root (10 GiB) plus `lv_layout` |
 | `lv_layout` | see `packer/build/variables.pkr.hcl` | Separate filesystems: mount, size, options |
 | `cpu`, `memory_mb` | `2`, `4096` | Build VM size (not baked into the image) |

@@ -77,7 +77,7 @@ Start-PodeServer -Threads 4 -ScriptBlock {
   Add-PodeRoute -Method Get -Path '/api/status' -ScriptBlock {
     Invoke-UiApi {
       @{ build = Get-UiBuildStatus (Get-PodeState -Name 'build'); pcs = @(Get-UiPcs); keys = (Get-UiKeyProtection).Description
-         setups = @(Get-UiSetups); setupRepo = Get-UiSetupRepo; setupDefaults = New-UiSetupDefaults }
+         setups = @(Get-UiSetups); setupRepo = Get-UiSetupRepo; setupDefaults = New-UiSetupDefaults; distros = @(Get-UiDistros) }
     }
   }
 
