@@ -357,7 +357,7 @@ $Distro = Get-IcVarValue $VarFile 'distro'
 if (-not $Distro) { $Distro = 'rocky10' }
 $defFile = Join-Path $Root "distros/$Distro.json"
 if ($Distro -cnotmatch '^[a-z][a-z0-9]*$' -or -not (Test-Path -LiteralPath $defFile)) {
-  $have = (Get-ChildItem (Join-Path $Root 'distros') -Filter '*.json' | ForEach-Object BaseName) -join ' '
+  $have = (Get-ChildItem (Join-Path $Root 'distros') -Filter '*.json' | ForEach-Object BaseName | Sort-Object -Culture '') -join ' '
   throw "ERROR: distro = ""$Distro"" in the var file, but there is no distros/$Distro.json (have: $have)"
 }
 $Def = Get-Content -LiteralPath $defFile -Raw | ConvertFrom-Json -AsHashtable

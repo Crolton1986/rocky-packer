@@ -71,7 +71,7 @@ var() { [[ -z $var_file ]] || sed -nE "s/^[[:space:]]*${1}[[:space:]]*=[[:space:
 # from, which key signs it, its repo files and its SCAP content.
 DISTRO=$(var distro); DISTRO=${DISTRO:-rocky10}
 [[ $DISTRO =~ ^[a-z][a-z0-9]*$ && -f $ROOT/distros/$DISTRO.json ]] \
-  || { rm -rf "$WORK"; die "distro = \"$DISTRO\" in the var file, but there is no distros/$DISTRO.json (have: $(cd "$ROOT/distros" && ls ./*.json | sed 's|^\./||; s|\.json$||' | paste -sd' ' -))"; }
+  || { rm -rf "$WORK"; die "distro = \"$DISTRO\" in the var file, but there is no distros/$DISTRO.json (have: $(cd "$ROOT/distros" && ls ./*.json | sed 's|^\./||; s|\.json$||' | LC_ALL=C sort | paste -sd' ' -))"; }
 # def FILTER: a value from the distro definition.
 def() { jq -r "$1 // empty" "$ROOT/distros/$DISTRO.json"; }
 # For messages a person copies: the var file option(s) as they were given.
