@@ -15,7 +15,10 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - name: Packer fmt, validate, shellcheck
+      - name: Install Pode for the local web UI test
+        shell: pwsh
+        run: Set-PSRepository PSGallery -InstallationPolicy Trusted; Install-Module Pode -Scope CurrentUser -Force
+      - name: Packer fmt, validate, shellcheck, tests
         run: ./build.sh --lint
       - name: Secret scan (tree and full history)
         run: docker run --rm -v "$PWD:/repo" zricethezav/gitleaks:latest git /repo --redact --verbose

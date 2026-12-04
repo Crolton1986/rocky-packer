@@ -1,11 +1,12 @@
 <#
 .SYNOPSIS
-  Build, publish and verify the Rocky Linux 10 CIS image on Nutanix AHV (Windows wrapper).
+  Build, publish and verify a CIS image on Nutanix AHV (Windows wrapper). Rocky Linux 10
+  by default; the var file's distro picks another definition in distros/.
 
 .DESCRIPTION
   Same steps as build.sh: get the latest Packer (signature checked), resolve the newest
-  Rocky 10 GenericCloud-LVM image and verify its signed CHECKSUM, build, then boot two
-  clones and check them.
+  base image of the distro and verify its signed checksum, build, then boot two clones and
+  check them.
 
   Needs PowerShell 7.3+, Git for Windows (its bundled gpg.exe checks signatures) and
   ssh-keygen.exe (Windows OpenSSH client).
@@ -16,24 +17,40 @@
 .EXAMPLE
   ./build.ps1 -VarFile .\site.pkrvars.hcl
 .EXAMPLE
+  ./build.ps1 -VarFile .\env.pkrvars.hcl, .\setup.pkrvars.hcl   # environment file, then image setup
+.EXAMPLE
+  ./build.ps1 -VarFile .\site.pkrvars.hcl -Check   # is this Prism Central ready? (also runs before a build)
+.EXAMPLE
   ./build.ps1 -Lint    # fmt and validate only, no Nutanix access needed
+.EXAMPLE
+  ./build.ps1 -VarFile .\site.pkrvars.hcl -Rollback rocky10-cis-l1   # move <stream>-latest back one image
+
+  After verify passes the image is promoted: tagged <stream>-latest in Prism (README,
+  "Image channels"). -NoPromote skips that. An image that fails verify is deleted unless
+  -KeepFailed.
 #>
 #Requires -Version 7.3
 [CmdletBinding()]
 param(
-  [string]$VarFile,
+  [string[]]$VarFile,  # one or more; later files win (an environment file, then an image setup file)
+  [switch]$Check,
   [switch]$SkipVerify,
   [switch]$Lint,
-  [string]$VerifyOnly
+  [string]$VerifyOnly,
+  [switch]$NoPromote,
+  [switch]$KeepFailed,
+  [string]$Stream,     # stream for -VerifyOnly; default from the var file or the CIS level
+  [string]$Rollback,
+  [string]$RunId       # name of this run's history folder, output/runs/<RunId> (default: UTC timestamp)
 )
 $ErrorActionPreference = 'Stop'
+# pwsh -File passes '-VarFile a,b' as one string; split it so both spellings work.
+$VarFile = @($VarFile | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
 Set-StrictMode -Version Latest
 
 $Root = $PSScriptRoot
 $Out = if ($env:OUTPUT_DIR) { $env:OUTPUT_DIR } else { Join-Path $Root 'output' }
 $Tools = Join-Path $Root '.tools'
-$ImageDirUrl = if ($env:ROCKY_IMAGE_DIR_URL) { $env:ROCKY_IMAGE_DIR_URL } else { 'https://dl.rockylinux.org/pub/rocky/10/images/x86_64' }
-$RockyFpr = 'FC226859C0860BF0DDB95B085B106C736FEDFC85'
 $HashicorpFpr = 'C874011F0AB405110D02105534365D9472D7468F'
 
 $script:Step = 'starting up'
@@ -198,21 +215,29 @@ function Get-Packer {
   return $exe
 }
 
+# A distro that has a definition but no build path yet stops here, before anything starts.
+function Assert-Distro {
+  if (-not $Def.supported) { Die "$($Def.label) (distro = ""$Distro"") is not built yet; see README, ""Distros"". Pick another distro in the image setup." }
+}
+
+# Newest base image of the distro, its checksum signed by the distro's key (distros/<distro>.json).
 function Resolve-Base {
-  Set-Step "finding the newest Rocky image at $ImageDirUrl"
-  $listing = (Invoke-WebRequest "$ImageDirUrl/").Content
-  $name = [regex]::Matches($listing, 'Rocky-10-GenericCloud-LVM-10\.\d+-\d{8}\.\d+\.x86_64\.qcow2(?=")') |
-    ForEach-Object Value | Sort-Object -Unique |
-    Sort-Object { [int]([regex]::Match($_, '-10\.(\d+)-').Groups[1].Value) }, { [regex]::Match($_, '-(\d{8}\.\d+)\.').Groups[1].Value } |
-    Select-Object -Last 1
-  if (-not $name) { Die "no GenericCloud-LVM image found at $ImageDirUrl" }
-  Set-Step "downloading and verifying the signed CHECKSUM for $name"
+  $b = $Def.base
+  $dir = if ($b.dir_url_env -and [Environment]::GetEnvironmentVariable($b.dir_url_env)) { [Environment]::GetEnvironmentVariable($b.dir_url_env) } else { $b.dir_url }
+  Set-Step "finding the newest $($Def.label) base image at $dir"
+  $listing = (Invoke-WebRequest "$dir/").Content
+  $minorOf = { param($n) [regex]::Match($n, $b.minor_regex).Value }
+  $name = [regex]::Matches($listing, "$($b.file_regex)(?="")") | ForEach-Object Value | Sort-Object -Unique |
+    Sort-Object { [version](& $minorOf $_) }, { $_ } | Select-Object -Last 1
+  if (-not $name) { Die "no image matching $($b.file_regex) at $dir" }
+  $sumName = $b.checksum_file.Replace('{file}', $name); $sigName = $b.signature_file.Replace('{file}', $name)
+  Set-Step "downloading and verifying the signed checksum for $name"
   $sumFile = Join-Path $Work 'CHECKSUM'; $ascFile = Join-Path $Work 'CHECKSUM.asc'
-  $key = Join-Path $Root 'keys/RPM-GPG-KEY-Rocky-10'
+  $key = Join-Path $Root $b.key
   $ok = $false
   foreach ($attempt in 1, 2) {
-    Invoke-WebRequest "$ImageDirUrl/$name.CHECKSUM" -OutFile $sumFile
-    Invoke-WebRequest "$ImageDirUrl/$name.CHECKSUM.asc" -OutFile $ascFile
+    Invoke-WebRequest "$dir/$sumName" -OutFile $sumFile
+    Invoke-WebRequest "$dir/$sigName" -OutFile $ascFile
     $problems = @()
     foreach ($f in $sumFile, $ascFile) {
       $len = (Get-Item $f).Length
@@ -221,7 +246,7 @@ function Resolve-Base {
     }
     if (-not (Test-Path $key) -or (Get-Item $key).Length -eq 0) { $problems += "key file missing or empty: $key" }
     if ($problems) { $script:GpgDetail = $problems }
-    elseif (Test-GpgSignature $key $RockyFpr $ascFile $sumFile) { $ok = $true; break }
+    elseif (Test-GpgSignature $key $b.fingerprint $ascFile $sumFile) { $ok = $true; break }
     if ($attempt -eq 1) { Write-Host "    signature check failed, downloading again" -ForegroundColor Yellow }
   }
   if (-not $ok) {
@@ -231,14 +256,21 @@ function Resolve-Base {
     Copy-Item $sumFile, $ascFile -Destination $dbg -Force
     Set-Content (Join-Path $dbg 'gpg.txt') $script:GpgDetail
     $script:GpgDetail | ForEach-Object { Write-Host "    $_" -ForegroundColor Red }
-    Die "CHECKSUM signature for $name did not verify against the Rocky 10 key. Source: $ImageDirUrl/$name.CHECKSUM(.asc). Files and gpg output saved in $dbg"
+    Die "$sumName did not verify against the $($Def.label) key ($($b.key)). Source: $dir/$sumName and $sigName. Files and gpg output saved in $dbg"
   }
-  $line = Get-Content $sumFile | Where-Object { $_ -match "^SHA256 \($([regex]::Escape($name))\) = ([0-9a-f]{64})$" } | Select-Object -First 1
-  if (-not $line) { Die "no SHA256 for $name in CHECKSUM" }
-  $sha = ($line -split ' = ')[1]
-  $minor = [regex]::Match($name, '-(10\.\d+)-').Groups[1].Value
+  $n = [regex]::Escape($name)
+  $re = switch ($b.checksum_format) {
+    'bsd' { "^SHA256 \($n\) = ([0-9a-f]{64})$" }
+    'gnu' { "^([0-9a-f]{64}) [ *]$n$" }
+    default { Die "distros/$Distro.json: checksum_format must be bsd or gnu" }
+  }
+  $m = Get-Content $sumFile | ForEach-Object { [regex]::Match($_, $re) } | Where-Object Success | Select-Object -First 1
+  if (-not $m) { Die "no SHA256 for $name in $sumName" }
+  $sha = $m.Groups[1].Value
+  $minor = & $minorOf $name
+  if (-not $minor) { Die "no release matching $($b.minor_regex) in $name" }
   Log "base $name (sha256 $sha, signature OK)"
-  return @{ Name = $name; Url = "$ImageDirUrl/$name"; Sha = $sha; Minor = $minor }
+  return @{ Name = $name; Url = "$dir/$name"; Sha = $sha; Minor = $minor }
 }
 
 function New-BuildKey {
@@ -252,20 +284,92 @@ function New-BuildKey {
   return @('-var', "ssh_private_key_file=$key", '-var', "ssh_public_key=$((Get-Content "$key.pub" -Raw).Trim())")
 }
 
+# enable_hooks with no hooks/*.sh fails inside the builder VM minutes in (50-hooks.sh), so
+# stop before anything starts. hooks/ ships only *.example files.
+function Assert-Hooks {
+  if ("$(Get-IcVarValue $VarFile 'enable_hooks')" -ne 'true') { return }
+  if (-not (Get-ChildItem (Join-Path $Root 'hooks') -Filter '*.sh' -File -ErrorAction SilentlyContinue)) {
+    Die 'enable_hooks = true but hooks/ has no *.sh files (only examples). Copy one, e.g. Copy-Item hooks/10-site-ca.sh.example hooks/10-site-ca.sh, or set enable_hooks = false'
+  }
+}
+
 function Write-PluginVersion {
   $p = (& $Packer plugins installed 2>$null) | Where-Object { $_ -match 'nutanix' } | ForEach-Object { Split-Path "$_" -Leaf }
   Log "Nutanix plugin: $(if ($p) { $p -join ', ' } else { 'not found' })"
 }
 
-function Get-VarFileArgs { if ($VarFile) { @("-var-file=$((Resolve-Path $VarFile).Path)") } else { @() } }
+# Stream for -VerifyOnly, where there is no fresh manifest: -Stream, else image_stream from the
+# var file, else the distro's default (distros/<distro>.json), as packer/build does.
+function Get-DefaultStream {
+  if ($Stream) { return $Stream }
+  $level = $env:CIS_LEVEL
+  if (-not $level) { $level = Get-IcVarValue $VarFile 'cis_level' }
+  $s = Get-IcVarValue $VarFile 'image_stream'
+  if (-not $s) { $s = $Def.stream }
+  $s.Replace('{level}', $(if ($level) { $level } else { '1' }))
+}
+
+# For messages a person copies: one quoted, comma-separated -VarFile. PowerShell refuses the
+# parameter given twice, and paths may hold spaces.
+function Get-VarFileHint {
+  $f = @($VarFile | Where-Object { $_ })
+  if ($f) { "-VarFile ""$($f -join ',')"" " } else { '' }
+}
+
+function Get-VarFileArgs { @($VarFile | Where-Object { $_ } | ForEach-Object { "-var-file=$((Resolve-Path $_).Path)" }) }
+
+# Readiness of this Prism Central (README, "Ready to build"): checked once, then remembered in
+# $Out/.ready/<hash>.json (shared with build.sh and the UI). Changing the endpoint, cluster,
+# subnet or credentials checks again; so does -Check, and any failed run after the check.
+function Assert-Ready([string]$ForStream, [switch]$Force) {
+  $hash = Get-IcReadyHash -VarFile $VarFile
+  $mark = Get-IcReadyMark $Out $hash
+  if (-not $Force -and $mark) {
+    if (@($mark.streams) -contains $ForStream) { Log "Prism Central ready (checked $($mark.checked); ./build.ps1 -Check to check again)" }
+    else {
+      Set-Step "creating the categories for stream $ForStream"
+      Initialize-IcStream -Conn (New-IcConnection -VarFile $VarFile) -Stream $ForStream
+      Save-IcReadyMark $Out $hash (@($mark.streams) + $ForStream) $mark.results $mark.prism
+    }
+    $script:ReadyHash = $hash
+    return
+  }
+  Set-Step 'checking Prism Central is ready to build on'
+  Remove-IcReadyMark $Out $hash
+  $r = Test-IcReady -VarFile $VarFile -Streams $ForStream
+  $r.Results | ForEach-Object { Write-Host ('  {0,-5}  {1,-12}  {2}' -f $_.status, $_.name, $_.detail) -ForegroundColor $(if ($_.status -eq 'fail') { 'Red' } else { 'Gray' }) }
+  if (-not $r.Ready) {
+    $vf = (Get-VarFileHint)
+    Die "Prism Central is not ready to build on: fix the fail lines above, then run again (./build.ps1 ${vf}-Check checks without building)"
+  }
+  Save-IcReadyMark $Out $hash @($ForStream) $r.Results (Get-IcVarValue $VarFile 'nutanix_endpoint')
+  $script:ReadyHash = $hash
+  Log "Prism Central ready; remembered in $(Join-Path $Out ".ready/$hash.json")"
+}
 
 # The key-to-password mapping below must not leak into the caller's shell, or the next run
 # sees both variables set. Restored in finally.
 $SavedUser = $env:NUTANIX_USERNAME; $SavedPass = $env:NUTANIX_PASSWORD
+Import-Module (Join-Path $Root 'tools/ImageChannel.psm1') -Force
+$script:ReadyHash = $null
+$script:BuiltImage = $null; $script:Verifying = $false; $script:Promoted = ''; $imageStream = ''
+$script:VerifyState = 'not run'; $script:Deleted = ''; $script:RunDir = $null; $imageName = ''
+$script:Started = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
 $Work = Join-Path ([IO.Path]::GetTempPath()) ("rocky-packer-" + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory $Work | Out-Null
 try {
   Need 'ssh-keygen'
+  # The distro to build (README, "Distros"): distros/<distro>.json says where its base image comes
+  # from, which key signs it, its repo files and its SCAP content.
+  $Distro = Get-IcVarValue $VarFile 'distro'
+  if (-not $Distro) { $Distro = 'rocky10' }
+  $defFile = Join-Path $Root "distros/$Distro.json"
+  if ($Distro -cnotmatch '^[a-z][a-z0-9]*$' -or -not (Test-Path -LiteralPath $defFile)) {
+    $have = (Get-ChildItem (Join-Path $Root 'distros') -Filter '*.json' | ForEach-Object BaseName | Sort-Object -Culture '') -join ' '
+    Die "distro = ""$Distro"" in the var file, but there is no distros/$Distro.json (have: $have)"
+  }
+  $Def = Get-Content -LiteralPath $defFile -Raw | ConvertFrom-Json -AsHashtable
+
   # Service accounts authenticate with an API key. The Nutanix plugin takes it as the
   # password with the fixed username X-ntnx-api-key.
   if ($env:NUTANIX_API_KEY) {
@@ -273,6 +377,28 @@ try {
     $env:NUTANIX_USERNAME = 'X-ntnx-api-key'
     $env:NUTANIX_PASSWORD = $env:NUTANIX_API_KEY
   }
+  if ($Rollback) {
+    Set-Step "rolling back $Rollback"
+    $null = Invoke-IcRollback -Conn (New-IcConnection -VarFile $VarFile) -Stream $Rollback
+    return
+  }
+  if ($Check) {
+    New-Item -ItemType Directory -Force $Out | Out-Null
+    Assert-Ready (Get-DefaultStream) -Force
+    return
+  }
+  # History for people and the local UI: output/runs/<id>/ keeps build.log (everything this run
+  # printed), run.txt (one key=value per line) and copies of build-info and verify results.
+  if (-not $Lint) {
+    if (-not $RunId) { $RunId = (Get-Date).ToUniversalTime().ToString('yyyyMMdd-HHmmss') }
+    if ($RunId -notmatch '^[A-Za-z0-9._-]+$') { Die "-RunId may only use letters, digits, '.', '_' and '-'" }
+    $script:RunDir = Join-Path $Out "runs/$RunId"
+    New-Item -ItemType Directory -Force $script:RunDir | Out-Null
+    $null = Start-Transcript -LiteralPath (Join-Path $script:RunDir 'build.log') -Append -UseMinimalHeader
+    Log "run $RunId, history in $script:RunDir"
+  }
+  if (-not $Lint -and -not $VerifyOnly) { Assert-Distro; Assert-Hooks }
+  if (-not $Lint) { New-Item -ItemType Directory -Force $Out | Out-Null; Assert-Ready (Get-DefaultStream) }
   $Gpg = Find-Gpg
   Log "gpg: $Gpg"
   New-Item -ItemType Directory -Force $Out | Out-Null
@@ -287,7 +413,15 @@ try {
       if (-not [Environment]::GetEnvironmentVariable($n)) { [Environment]::SetEnvironmentVariable($n, 'lint.example.invalid') }
     }
     $common = $keyArgs + @('-var', 'cluster_name=lint', '-var', 'subnet_name=lint')
-    $baseVars = @('-var', 'base_image_url=https://example.invalid/base.qcow2', '-var', "base_image_sha256=$('0' * 64)", '-var', 'rocky_minor=10.0')
+    $baseVars = @('-var', 'base_image_url=https://example.invalid/base.qcow2', '-var', "base_image_sha256=$('0' * 64)", '-var', 'os_minor=10.0')
+    Set-Step 'lint: distro definitions (distros/*.json)'
+    foreach ($f in Get-ChildItem (Join-Path $Root 'distros') -Filter '*.json') {
+      $d = Get-Content $f -Raw | ConvertFrom-Json -AsHashtable
+      if ($d.id -cne $f.BaseName -or -not $d.label -or $d.family -notin 'el', 'ubuntu' -or $d.method -notin 'cloud', 'iso' -or $d.supported -isnot [bool]) {
+        Die "distros/$($f.Name): needs id ($($f.BaseName)), label, family (el or ubuntu), method (cloud or iso) and supported"
+      }
+      # Field completeness and key fingerprints are checked by build.sh --lint (CI).
+    }
     Invoke-Native $Packer @('fmt', '-check', '-recursive', '-diff', (Join-Path $Root 'packer')) 'lint: packer fmt'
     Invoke-Native $Packer @('init', (Join-Path $Root 'packer/build')) 'lint: packer init'
     Invoke-Native $Packer (@('validate') + $common + $baseVars + @((Join-Path $Root 'packer/build'))) 'lint: validate build template (CIS level 1)'
@@ -301,7 +435,7 @@ try {
   }
 
   if ($VerifyOnly) {
-    $imageName = $VerifyOnly; $base = $null
+    $imageName = $VerifyOnly; $base = $null; $imageStream = Get-DefaultStream
   } else {
     $base = Resolve-Base
     $now = (Get-Date).ToUniversalTime()
@@ -312,15 +446,19 @@ try {
     Remove-Item (Join-Path $Out 'build') -Recurse -Force -ErrorAction SilentlyContinue
     Invoke-Native $Packer (@('build', '-timestamp-ui') + (Get-VarFileArgs) + $keyArgs + @(
         '-var', "output_dir=$Out", '-var', "base_image_url=$($base.Url)", '-var', "base_image_sha256=$($base.Sha)",
-        '-var', "rocky_minor=$($base.Minor)", '-var', "image_date=$date", '-var', "image_time=$time", (Join-Path $Root 'packer/build'))) 'building the image (create builder VM, provision, CIS hardening, publish to Prism image service)'
+        '-var', "distro=$Distro", '-var', "os_minor=$($base.Minor)", '-var', "image_date=$date", '-var', "image_time=$time", (Join-Path $Root 'packer/build'))) 'building the image (create builder VM, provision, CIS hardening, publish to Prism image service)'
     Set-Step 'reading packer-manifest.json'
     $manifest = Get-Content (Join-Path $Out 'packer-manifest.json') -Raw | ConvertFrom-Json
     $imageName = $manifest.builds[-1].custom_data.image_name
     if (-not $imageName) { Die 'image name not found in packer-manifest.json' }
-    Log "published $imageName"
+    $script:BuiltImage = $imageName
+    $imageStream = $manifest.builds[-1].custom_data.image_stream
+    if (-not $imageStream) { Die 'image_stream not found in packer-manifest.json' }
+    Log "published $imageName (stream $imageStream)"
   }
 
   if (-not $SkipVerify) {
+    $script:Verifying = $true
     Remove-Item (Join-Path $Out 'verify') -Recurse -Force -ErrorAction SilentlyContinue
     Invoke-Native $Packer @('init', '-upgrade', (Join-Path $Root 'packer/verify')) 'installing Packer plugins for the verify template'
     Write-PluginVersion
@@ -338,16 +476,30 @@ try {
     $ka = (Get-Content (Join-Path $Out 'verify/clone_a/hostkey') -Raw).Trim()
     $kb = (Get-Content (Join-Path $Out 'verify/clone_b/hostkey') -Raw).Trim()
     if ($ka -eq $kb) { Die 'clones share an SSH host key' }
+    $script:Verifying = $false; $script:VerifyState = 'passed'
     Log 'verify passed: both clones PASS, machine-ids and host keys differ'
+    if ($NoPromote) { $script:Promoted = 'no (-NoPromote)'; Log "not promoting $imageName (-NoPromote)" }
+    else {
+      Set-Step "promoting $imageName to $imageStream-latest (Prism categories)"
+      try { Invoke-IcPromote -Conn (New-IcConnection -VarFile $VarFile) -Stream $imageStream -Name $imageName }
+      catch {
+        $script:Promoted = 'failed'
+        $vf = (Get-VarFileHint)
+        Die "verify passed but promotion failed: $($_.Exception.Message). $imageName stays in Prism. Retry with: ./tools/ImageChannel.ps1 ${vf}promote $imageStream $imageName"
+      }
+      $script:Promoted = 'yes'
+    }
   }
+  else { $script:Promoted = 'no (verify skipped)'; $script:VerifyState = 'skipped' }
 
   Set-Step 'writing build-info.txt and SHA256SUMS'
   $info = @("image_name=$imageName", "packer=$(& $Packer version | Select-Object -First 1)")
   $info += (& $Packer plugins installed) | ForEach-Object { "plugin=$_" }
   if ($base) { $info += "base_image=$($base.Name)", "base_image_sha256=$($base.Sha)" }
   $info += "verify=$(if ($SkipVerify) { 'skipped' } else { 'passed' })"
+  $info += "image_stream=$imageStream", "promoted=$script:Promoted"
   Set-Content (Join-Path $Out 'build-info.txt') $info
-  $sums = Get-ChildItem $Out -Recurse -File | Where-Object { $_.FullName -notmatch '[\\/]\.keys[\\/]' -and $_.Name -ne 'SHA256SUMS' } |
+  $sums = Get-ChildItem $Out -Recurse -File | Where-Object { $_.FullName -notmatch '[\\/](\.keys|runs)[\\/]' -and $_.Name -ne 'SHA256SUMS' } |
     Sort-Object FullName | ForEach-Object {
       "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower())  ./$([IO.Path]::GetRelativePath($Out, $_.FullName) -replace '\\', '/')"
     }
@@ -365,6 +517,41 @@ catch {
   $script:Failed = $true
 }
 finally {
+  # A build that published an image and then failed verify (or was stopped during it) deletes
+  # that image, so only verified images stay in Prism. -KeepFailed keeps it for debugging.
+  if ($script:Verifying -and $script:BuiltImage) {
+    $script:VerifyState = 'failed'
+    if ($KeepFailed) { $script:Deleted = 'no (-KeepFailed)'; Log "kept $script:BuiltImage, which did not pass verify (-KeepFailed)" }
+    else {
+      try { Remove-IcImage -Conn (New-IcConnection -VarFile $VarFile) -Name $script:BuiltImage; $script:Deleted = 'yes'; Log "deleted $script:BuiltImage, which did not pass verify" }
+      catch { $script:Deleted = 'failed'; Log "could not delete $($script:BuiltImage): $($_.Exception.Message). Remove it in Prism (Images) or with: ./tools/ImageChannel.ps1 delete $script:BuiltImage" }
+    }
+  }
+  # A failed run checks again next time: something about Prism may have changed.
+  $runOk = -not $script:Failed -and $script:VerifyState -ne 'failed' -and $script:Promoted -ne 'failed'
+  if (-not $runOk -and $script:ReadyHash) { Remove-IcReadyMark $Out $script:ReadyHash }
+  if ($script:RunDir) {
+    $ok = -not $script:Failed -and $script:VerifyState -ne 'failed' -and $script:Promoted -ne 'failed'
+    $prism = Get-IcVarValue $VarFile 'nutanix_endpoint'
+    $rec = @("run_id=$RunId", "started=$script:Started", "finished=$((Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ'))",
+      "result=$(if ($ok) { 'passed' } else { 'failed' })")
+    if (-not $ok) { $rec += "failed_step=$script:Step" }
+    $rec += "mode=$(if ($VerifyOnly) { 'verify-only' } else { 'build' })", "prism=$(if ($prism) { $prism } else { $env:NUTANIX_ENDPOINT })",
+      "cis_level=$env:CIS_LEVEL", "image_name=$imageName", "image_stream=$imageStream", "verify=$script:VerifyState", "promoted=$script:Promoted"
+    if ($script:Deleted) { $rec += "deleted=$script:Deleted" }
+    Set-Content (Join-Path $script:RunDir 'run.txt') $rec
+    if ($ok -and (Test-Path (Join-Path $Out 'build-info.txt'))) { Copy-Item (Join-Path $Out 'build-info.txt') $script:RunDir }
+    if ($script:VerifyState -in 'passed', 'failed') {
+      foreach ($c in 'clone_a', 'clone_b') {
+        $src = Join-Path $Out "verify/$c"
+        if (Test-Path (Join-Path $src 'checks.txt')) {
+          $dst = New-Item -ItemType Directory -Force (Join-Path $script:RunDir "verify/$c")
+          Copy-Item (Join-Path $src 'checks.txt'), (Join-Path $src 'result') $dst -ErrorAction SilentlyContinue
+        }
+      }
+    }
+    try { $null = Stop-Transcript } catch { }
+  }
   $env:NUTANIX_USERNAME = $SavedUser; $env:NUTANIX_PASSWORD = $SavedPass
   Remove-Item $Work -Recurse -Force -ErrorAction SilentlyContinue
   Remove-Item (Join-Path $Out '.keys') -Recurse -Force -ErrorAction SilentlyContinue

@@ -49,7 +49,7 @@ Your machine (or the Jenkins agent):
   The script uses the `gpg.exe` that ships with Git and the OpenSSH client built into
   Windows 10/11. Run everything below from **PowerShell 7** (`pwsh`), not the older
   "Windows PowerShell" 5.1.
-- Linux or macOS: `git`, `bash`, `curl`, `gpg`, `ssh-keygen`, `unzip`, `sha256sum`.
+- Linux or macOS: `git`, `bash`, `curl`, `gpg`, `jq`, `ssh-keygen`, `unzip`, `sha256sum`.
 
 You don't need to install Packer. The scripts download the newest release, check
 HashiCorp's signature on it and keep it in `.tools/` inside the repo.
@@ -165,6 +165,26 @@ settings file while testing, or better, trust its CA on your machine.
 This downloads Packer and the Nutanix plugin and validates the templates without touching
 Prism. If it passes, your tools are in order.
 
+### Ready to build
+
+```bash
+./build.sh -var-file site.pkrvars.hcl --check
+```
+
+```powershell
+./build.ps1 -VarFile .\site.pkrvars.hcl -Check
+```
+
+A few seconds against Prism Central: it is reachable, the credentials work, the v4 APIs answer,
+the cluster and subnet in your settings file each exist exactly once, and the image's tag
+categories exist (created if missing). Every `fail` line says what to fix.
+
+You don't have to run it: the first build on a Prism Central runs it, and stops before Packer
+starts if anything fails. A passing check is remembered in `output/.ready/`, so later builds
+skip it and print `Prism Central ready (checked <date>)`. It runs again when you change the
+endpoint, cluster, subnet or credentials, after any failed run, and whenever you pass
+`--check`.
+
 ### 5. Build
 
 ```bash
@@ -179,23 +199,38 @@ What happens: Prism Central imports the base image, a temporary VM named
 `packer-rocky-10.x-cis-l1-YYYYMMDD-HHMM` boots, gets patched and hardened, and is captured as the
 image `rocky-10.x-cis-l1-YYYYMMDD-HHMM` (or your `image_name`). Then two test VMs (`packer-verify-a-...`,
 `packer-verify-b-...`) boot from the new image, get checked and are deleted. Plan for 30 to
-60 minutes. The run ends with `verify passed` and the image is ready in Prism under
-Images. If anything fails, the script stops with an error and Packer deletes its VMs.
+60 minutes. The run ends with `verify passed`, the image is tagged as the latest of its stream
+(see [Image channels](#image-channels)) and is ready in Prism under Images. If anything fails,
+the script stops with an error and Packer deletes its VMs. An image that fails verify is
+deleted too, so every image left in Prism passed it.
 
 Other modes:
 
 | Linux | Windows | What it does |
 |---|---|---|
 | `--skip-verify` | `-SkipVerify` | Build only, no test VMs |
-| `--verify-only <image>` | `-VerifyOnly <image>` | Test an existing image |
+| `--verify-only <image>` | `-VerifyOnly <image>` | Test an existing image, then promote it |
+| `--no-promote` | `-NoPromote` | Build and verify, but don't tag the image latest |
+| `--keep-failed` | `-KeepFailed` | Keep an image that fails verify, for troubleshooting |
+| `--rollback <stream>` | `-Rollback <stream>` | Move the latest tag back one image (needs the var file) |
+| `--check` | `-Check` | Is this Prism Central ready? ([Ready to build](#ready-to-build)) |
 | `--lint` | `-Lint` | Format and validation checks only |
+
+You can split the settings file in two, the Prism Central part (endpoint, cluster, subnet,
+NTP) and the image part (distro, package mirror, stream, CIS level, sizes, disk layout), and
+pass both:
+`-var-file env.pkrvars.hcl -var-file setup.pkrvars.hcl` (Windows:
+`-VarFile ".\env.pkrvars.hcl,.\setup.pkrvars.hcl"`, one `-VarFile`, since PowerShell refuses
+it twice). A value in the later file wins. The
+[local web UI](#local-web-ui) keeps them this way.
 
 ### Output
 
 ```
 output/
   packer-manifest.json        Packer manifest (image name, base image, CIS level)
-  build-info.txt              Packer and plugin versions actually used, base image, verify result
+  build-info.txt              Packer and plugin versions actually used, base image, verify result,
+                              stream and whether the image was promoted
   build/manifest.txt          OS, kernel, SSG/OpenSCAP versions, scan totals
   build/packages.tsv          every installed package and version
   build/oscap-report.html     CIS scan of the image (ARF XML next to it)
@@ -203,7 +238,12 @@ output/
   verify/clone_a/checks.txt   PASS/FAIL per check on a deployed clone, plus its OpenSCAP report
   verify/clone_b/...
   SHA256SUMS
+  runs/<run-id>/              one folder per run, kept across runs: build.log (everything the
+                              run printed), run.txt (result, image, stream, verify, promoted),
+                              build-info.txt and the verify results
 ```
+
+`--run-id <name>` (`-RunId`) names the run's folder; the default is the UTC start time.
 
 ## Running from Jenkins
 
@@ -217,7 +257,7 @@ Jenkinsfile). Give it the label `packer-linux`, or change the label at the top o
 Jenkinsfile. The agent needs:
 
 - `git`, `bash`, `curl`, `gpg`, `ssh-keygen`, `unzip`, `sha256sum`. On Rocky or RHEL:
-  `dnf install -y git curl gnupg2 openssh-clients unzip`
+  `dnf install -y git curl gnupg2 jq openssh-clients unzip`
 - HTTPS to Prism Central (port 9440), `releases.hashicorp.com`, `checkpoint-api.hashicorp.com`,
   `api.github.com` and `github.com` (Packer plugin download), and `dl.rockylinux.org` (or your mirror)
 - SSH (port 22) to the build subnet, because Packer connects from the agent to the build VM
@@ -272,6 +312,136 @@ The Jenkinsfile sets `cron('H H 1 * *')`: once on the 1st of every month, at a t
 picks to spread load. Change that line to adjust it. Each run produces a new image named
 with that day's date; old images stay in Prism until you delete them.
 
+The `PROMOTE` parameter (on by default) tags the image latest after verify passes. For two
+Prism Centrals, make one job per Prism Central, each with its own `rocky-pkrvars` (and API
+key) credential. The tagging works the same on both.
+
+## Image channels
+
+Every image has a unique dated name, so consumers need a fixed way to ask "which image do I
+deploy?" That answer lives in Prism categories, set by the build and kept separately on each
+Prism Central:
+
+| Category | Value | On which images |
+|---|---|---|
+| `image-stream` | `rocky10-cis-l1` | every image of that stream that passed verify |
+| `image-channel` | `rocky10-cis-l1-latest` | the one image to deploy |
+| `image-channel` | `rocky10-cis-l1-revoked` | images taken back by a rollback |
+
+The stream is `image_stream` from the var file (default `rocky10-cis-l{level}`, so
+`rocky10-cis-l1` or `rocky10-cis-l2`). Another OS or profile only needs its own stream name.
+
+**Promotion** happens on its own after verify passes: the new image gets the `-latest` tag
+first, then the old one loses it. If tagging fails, the old image stays latest and the build
+fails.
+
+**Rollback** is one command when the latest image turns out bad:
+
+```bash
+./build.sh -var-file site.pkrvars.hcl --rollback rocky10-cis-l1
+```
+
+```powershell
+./build.ps1 -VarFile .\site.pkrvars.hcl -Rollback rocky10-cis-l1
+```
+
+The bad image gets `-revoked` (and is kept, so you can find out what went wrong); the newest
+verified image before it gets `-latest`. A revoked image is never picked again unless you
+promote it with `--force`.
+
+**Looking it up** from a script, Terraform wrapper or pipeline:
+
+```bash
+tools/image-channel.sh --var-file site.pkrvars.hcl latest rocky10-cis-l1
+```
+
+It prints the image name and its UUID, tab-separated, and exits 0. Exit 2 means no image
+carries the tag, exit 3 means several do (a promotion is running or was interrupted: wait a
+minute, then re-run it). `list <stream>` shows every image of a stream with its state.
+`tools/ImageChannel.ps1` takes the same commands on Windows. Both read the credentials and the
+Prism Central address the same way the build does.
+
+`check [stream...]` tells you whether a Prism Central is ready to build on before you spend
+an hour finding out: it reaches it, tests the credentials and the v4 APIs, finds the var
+file's cluster and subnet (exactly one of each), creates the stream's categories if they are
+missing, and fails if a stream has two latest images. Each line is `ok`, `fail` with the fix,
+or `skip` for what can't be tested without changing anything (whether Prism can download the
+base image, and image update permission). Exit 0 ready, 1 not.
+
+The Prism account needs View and Create Category, and View, Update and Delete Image, on top of
+what the build needs. If the build is interrupted halfway, re-running the same command fixes
+the tags; [DESIGN](docs/DESIGN.md#image-channels) has the details.
+
+## Local web UI
+
+A small web page for the same jobs, run on your own machine: which image each Prism Central
+has tagged latest, the history of every build with its log and verify results, and buttons
+to start a build, roll back, or make a revoked image latest again. There is no central
+server; each person runs their own copy with their own API keys.
+
+```powershell
+Install-Module -Name Pode -Scope CurrentUser   # once, no admin needed
+./ui/Start-ImageUi.ps1
+```
+
+Then open `http://localhost:8090`. It listens on localhost only and has no sign-in, so only
+your computer can reach it. Needs PowerShell 7.4+; builds it starts run `build.ps1` on
+Windows and `build.sh` elsewhere, so the build requirements above still apply.
+
+The UI keeps two things apart:
+
+- **Prism Centrals** (Settings) are where you build: address, cluster, subnet, optional NTP
+  servers, and an API key. "Fill in" copies these from an existing var file. Saving
+  runs the [readiness check](#ready-to-build) and shows each line of it; the badge says Ready
+  or Not ready. Builds reuse a passing check until the settings or the key change or a build
+  fails, then check again on their own. "Check again" runs it now.
+- **Image setups** (Setups) are what you build: [distro](#distros), optional package mirror,
+  stream, CIS level, image name, build VM size, disk size, the separate filesystems, hooks.
+  The mirror lives here because a mirror serves one distro. Changing the distro also changes
+  the stream and image name while they still hold the old distro's defaults. Distros without
+  a build path yet show in the list but can't be picked. A Prism Central saved with a mirror
+  before this keeps passing it to builds (a setup's mirror wins) until it is saved again;
+  Settings says to move it. They hold no Prism Central settings, so one setup
+  builds on either Prism Central. The form checks what Packer would reject (and that the disk
+  fits the filesystems) before you save.
+
+A build is one setup on one Prism Central: pick the setup on Images and press Build. The UI
+passes the Prism Central's var file and the setup's var file to `build.sh`/`build.ps1`.
+
+Setups are stored in `ui/data/setups/<name>.pkrvars.hcl`. To share them, "Export zip" (and
+"Import zip" on another machine), or set a setup repository on Settings and use "Send to git"
+on a setup: the UI commits just that file to the repository and folder you named, with your
+own git sign-in (SSH key or credential helper; the UI stores no token), and "Pull from git"
+brings setups back. Prism Central settings never leave your machine.
+
+Keys are stored encrypted in `ui/data/` (gitignored): with Windows DPAPI, or elsewhere
+with AES-256-GCM and a key in `~/.config/rocky-packer-ui/master.key`
+(`IMAGEUI_MASTER_KEY_FILE` points somewhere else). The key is handed only to the build it
+starts, never written to its environment or a log.
+
+Each Prism Central builds into its own folder, `output/<name>/`, with its run history under
+`output/<name>/runs/`. One build runs at a time. Everything the UI does is listed on
+**History** (`ui/data/audit.jsonl`).
+
+## Distros
+
+`distro` in the var file (or the image setup in the UI) picks what to build. Each distro is
+one file in [distros/](distros): where its base image comes from, which key signs it, its
+repo files (for `repo_mirror_url`), its SCAP data stream, CIS profiles and tailoring, and its
+default `image_stream` and `image_name`.
+
+| `distro` | Distro | Status |
+|---|---|---|
+| `rocky10` (default) | Rocky Linux 10 | Built from the GenericCloud-LVM image |
+| `rocky9` | Rocky Linux 9 | Not built yet: needs an install from the ISO |
+| `alma9`, `alma10` | AlmaLinux 9, 10 | Not built yet: needs an install from the ISO |
+| `ubuntu2404` | Ubuntu 24.04 LTS | Not built yet: needs an install from the ISO |
+
+Only Rocky 10 publishes a cloud image with LVM, which the separate CIS filesystems are carved
+from. The others ship cloud images without LVM, so they will install from the ISO with the
+filesystems made at install time ([DESIGN](docs/DESIGN.md#distros)). Until then the wrappers
+stop at once on them, before anything is created in Prism.
+
 ## Variables
 
 Credentials come from the environment only: `NUTANIX_API_KEY` (service account) or
@@ -286,22 +456,26 @@ username `X-ntnx-api-key` and the key as the password, which is how the Nutanix 
 | `nutanix_endpoint` | required | Prism Central FQDN or IP (or env `NUTANIX_ENDPOINT`) |
 | `cluster_name` | required | AHV cluster for the temporary build and verify VMs |
 | `subnet_name` | required | Subnet for those VMs (DHCP or IPAM, reachable over SSH) |
+| `distro` | `rocky10` | Which distro to build, see [Distros](#distros) |
 | `cis_level` | `1` | CIS Server level, `1` or `2` |
 | `ntp_servers` | `[]` | chrony servers; empty keeps the Rocky pool |
-| `repo_mirror_url` | `""` | Mirror equivalent to `https://dl.rockylinux.org/pub/rocky` |
+| `repo_mirror_url` | `""` | Mirror of the distro's repos (Rocky 10: of `https://dl.rockylinux.org/pub/rocky`); belongs with the image setup |
 | `disk_size_gb` | `40` | Image disk size; must hold root (10 GiB) plus `lv_layout` |
 | `lv_layout` | see `packer/build/variables.pkr.hcl` | Separate filesystems: mount, size, options |
 | `cpu`, `memory_mb` | `2`, `4096` | Build VM size (not baked into the image) |
 | `boot_type` | `uefi` | `legacy`, `uefi` or `secure_boot` |
-| `image_name` | `rocky-{minor}-cis-l{level}-{date}-{time}` | Image name; placeholders `{minor}`, `{level}`, `{date}`, `{time}` (UTC). A fixed name (no `{date}`/`{time}`) needs `force_deregister = true` to replace last month's image |
+| `image_name` | the distro's, for Rocky 10 `rocky-{minor}-cis-l{level}-{date}-{time}` | Image name; placeholders `{minor}`, `{level}`, `{date}`, `{time}` (UTC). A fixed name (no `{date}`/`{time}`) needs `force_deregister = true` to replace last month's image |
 | `force_deregister` | `false` | Replace an image with the same name instead of failing |
+| `image_stream` | the distro's, for Rocky 10 `rocky10-cis-l{level}` | Stream for the [image channel](#image-channels) tags; `{level}` becomes the CIS level |
 | `enable_hooks` | `false` | Run `hooks/*.sh` before hardening, see [hooks/README.md](hooks/README.md) |
 | `nutanix_port` | `9440` | Prism Central port |
 | `nutanix_insecure` | `false` | Skip TLS verification of Prism Central |
 
-The wrappers set `base_image_url`, `base_image_sha256`, `rocky_minor`, `image_date`,
+The wrappers set `base_image_url`, `base_image_sha256`, `os_minor` (the base image's release,
+for example `10.3`; called `rocky_minor` before distros were added), `image_date`,
 `ssh_private_key_file`, `ssh_public_key` and `output_dir`. To build from a mirror of the
-Rocky image directory, set `ROCKY_IMAGE_DIR_URL`. Prism Central downloads the base image
+Rocky 10 image directory, set `ROCKY_IMAGE_DIR_URL` (each distro file names its variable in
+`base.dir_url_env`). Prism Central downloads the base image
 itself, so that URL must be reachable from Prism Central.
 
 ## Deploying from Prism Central
@@ -334,6 +508,7 @@ provider "nutanix" {} # reads NUTANIX_ENDPOINT, NUTANIX_USERNAME, NUTANIX_PASSWO
 
 data "nutanix_cluster" "this" { name = "cluster-01" }
 data "nutanix_subnet" "this" { subnet_name = "app-subnet" }
+# The image tagged rocky10-cis-l1-latest: tools/image-channel.sh latest rocky10-cis-l1 | cut -f1
 data "nutanix_image" "rocky" { image_name = "rocky-10.3-cis-l1-20261202-1448" }
 
 resource "nutanix_virtual_machine" "app" {
@@ -363,7 +538,7 @@ resource "nutanix_virtual_machine" "app" {
 ## Repository layout
 
 ```
-build.sh, build.ps1       wrappers: Packer download, base image check, build, verify
+build.sh, build.ps1       wrappers: Packer download, base image check, build, verify, promote
 Jenkinsfile               monthly rebuild example
 packer/build/             image build template
 packer/verify/            two-clone verify template (creates no image)
@@ -372,7 +547,11 @@ scripts/verify/checks.sh  checks run on each clone
 scap/                     OpenSCAP tailoring, one file per CIS level
 cloud-init/               build-time and example user-data
 hooks/                    optional vendor hooks (off by default)
-keys/                     Rocky 10 and HashiCorp public signing keys
+distros/                  one definition per distro: base image, signing key, repos, SCAP content
+keys/                     distro and HashiCorp public signing keys
+ui/                       local web UI (Pode): Prism Centrals, image setups, builds, rollback
+tools/                    image channel tags (image-channel.sh, ImageChannel.ps1/.psm1)
+tests/                    image channel tests against a mock Prism Central
 docs/                     DESIGN, DEVIATIONS, PITFALLS
 ```
 

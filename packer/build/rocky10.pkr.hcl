@@ -1,20 +1,30 @@
 locals {
+  # The distro definition (distros/<distro>.json): defaults, repo layout, SCAP content.
+  d          = jsondecode(file("${local.repo_root}/distros/${var.distro}.json"))
   image_date = var.image_date != "" ? var.image_date : formatdate("YYYYMMDD", timestamp())
   image_time = var.image_time != "" ? var.image_time : formatdate("hhmm", timestamp())
   # Fill the {minor}, {level}, {date} and {time} placeholders in var.image_name.
-  name_minor = replace(var.image_name, "{minor}", var.rocky_minor)
+  name_tpl   = var.image_name != "" ? var.image_name : local.d.image_name
+  name_minor = replace(local.name_tpl, "{minor}", var.os_minor)
   name_level = replace(local.name_minor, "{level}", "${var.cis_level}")
   name_date  = replace(local.name_level, "{date}", local.image_date)
   image_name = replace(local.name_date, "{time}", local.image_time)
-  build_dir  = "/home/packer/build"
-  repo_root  = abspath("${path.root}/../..")
+  # Stream for the image-channel tags; tools/image-channel.sh reads it from the manifest.
+  image_stream = replace(var.image_stream != "" ? var.image_stream : local.d.stream, "{level}", "${var.cis_level}")
+  build_dir    = "/home/packer/build"
+  repo_root    = abspath("${path.root}/../..")
 
   # Every provisioning script gets the same environment.
   build_env = [
     "BUILD_DIR=${local.build_dir}",
-    "ROCKY_MINOR=${var.rocky_minor}",
+    "OS_MINOR=${var.os_minor}",
     "CIS_LEVEL=${var.cis_level}",
     "REPO_MIRROR_URL=${var.repo_mirror_url}",
+    "REPO_GLOB=${local.d.repo.glob}",
+    "REPO_BASEURL=${local.d.repo.baseurl}",
+    "SSG_DATASTREAMS=${join(" ", local.d.scap.datastreams)}",
+    "CIS_PROFILE=${local.d.scap.profiles["${var.cis_level}"]}",
+    "SCAP_TAILORING=${replace(local.d.scap.tailoring, "{level}", "${var.cis_level}")}",
     "NTP_SERVERS=${join(" ", var.ntp_servers)}",
     "LV_LAYOUT=${join(" ", [for l in var.lv_layout : "${l.mount}:${l.size_gb}:${l.options}"])}",
     "ENABLE_HOOKS=${var.enable_hooks}",
@@ -67,7 +77,7 @@ source "nutanix" "rocky10" {
   ssh_timeout          = "20m"
 
   image_name           = local.image_name
-  image_description    = "Rocky Linux ${var.rocky_minor}, CIS Server L${var.cis_level} (OpenSCAP SSG), cloud-init ConfigDrive/NoCloud. Built ${local.image_date}-${local.image_time} UTC."
+  image_description    = "${local.d.label} (${var.os_minor}), CIS Server L${var.cis_level} (OpenSCAP SSG), cloud-init ConfigDrive/NoCloud. Built ${local.image_date}-${local.image_time} UTC."
   force_deregister     = var.force_deregister
   fail_if_image_exists = !var.force_deregister
 
@@ -155,7 +165,9 @@ build {
     strip_path = true
     custom_data = {
       image_name        = local.image_name
-      rocky_minor       = var.rocky_minor
+      image_stream      = local.image_stream
+      distro            = var.distro
+      os_minor          = var.os_minor
       cis_level         = "${var.cis_level}"
       base_image_url    = var.base_image_url
       base_image_sha256 = var.base_image_sha256

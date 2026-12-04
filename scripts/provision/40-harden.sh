@@ -1,28 +1,26 @@
 #!/bin/bash
-# CIS hardening with the SCAP Security Guide that Rocky ships in AppStream.
+# CIS hardening with the SCAP Security Guide the distro ships (AppStream on EL).
+# SSG_DATASTREAMS, CIS_PROFILE and SCAP_TAILORING come from distros/<distro>.json.
 # HARDEN_MODE=remediate (default) applies the tailored profile.
 # HARDEN_MODE=report scans again after the reboot and writes ARF + HTML for the manifest.
-# Skipped rules live in scap/tailoring-l<N>.xml; docs/DEVIATIONS.md explains each one.
+# Skipped rules live in the tailoring file; docs/DEVIATIONS.md explains each one.
 # shellcheck source=../lib/common.sh
 source "${BUILD_DIR:?}/scripts/lib/common.sh"
 require_root
 
 mode=${HARDEN_MODE:-remediate}
 level=${CIS_LEVEL:-1}
-case $level in
-  1) base_profile=cis_server_l1 ;;
-  2) base_profile=cis ;;      # SSG id for CIS Level 2 - Server
-  *) die "CIS_LEVEL must be 1 or 2" ;;
-esac
+[[ $level == 1 || $level == 2 ]] || die "CIS_LEVEL must be 1 or 2"
+base_profile=${CIS_PROFILE:?}   # Rocky 10: cis_server_l1, or cis for CIS Level 2 - Server
 profile=xccdf_org.ssgproject.content_profile_${base_profile}_image
-tailoring=$BUILD_DIR/scap/tailoring-l$level.xml
+tailoring=$BUILD_DIR/${SCAP_TAILORING:?}
 [[ -r $tailoring ]] || die "missing $tailoring"
 
 ds=""
-for f in /usr/share/xml/scap/ssg/content/ssg-rl10-ds.xml /usr/share/xml/scap/ssg/content/ssg-rhel10-ds.xml; do
-  [[ -r $f ]] && { ds=$f; break; }
+for f in ${SSG_DATASTREAMS:?}; do
+  [[ -r /usr/share/xml/scap/ssg/content/$f ]] && { ds=/usr/share/xml/scap/ssg/content/$f; break; }
 done
-[[ -n $ds ]] || die "no Rocky/RHEL 10 SSG data stream found; is scap-security-guide installed?"
+[[ -n $ds ]] || die "none of the SSG data streams $SSG_DATASTREAMS found; is scap-security-guide installed?"
 oscap info --profiles "$ds" | grep -q "content_profile_${base_profile}:" || \
   die "profile $base_profile not in $ds (SSG $(rpm -q scap-security-guide))"
 log "SSG $(rpm -q --qf '%{VERSION}-%{RELEASE}' scap-security-guide), data stream $(basename "$ds"), profile $profile"

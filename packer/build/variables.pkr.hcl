@@ -1,5 +1,5 @@
-# Base image. build.sh / build.ps1 resolve the newest GenericCloud-LVM image, verify its
-# signed CHECKSUM and pass these three values in. Set them yourself only for a mirror.
+# Base image. build.sh / build.ps1 resolve the newest base image of the distro (distros/),
+# verify its signed checksum and pass these three values in. Set them yourself only for a mirror.
 variable "base_image_url" {
   type        = string
   description = "URL Prism Central downloads the base qcow2 from."
@@ -14,26 +14,56 @@ variable "base_image_sha256" {
   }
 }
 
-variable "rocky_minor" {
+variable "os_minor" {
   type        = string
-  description = "Minor release of the base image, e.g. 10.3. Used in the image name and checked after dnf upgrade."
+  description = "Release of the base image, e.g. 10.3. Used in the image name and checked after the update."
   validation {
-    condition     = can(regex("^10\\.[0-9]+$", var.rocky_minor))
-    error_message = "The rocky_minor value must look like 10.N."
+    condition     = can(regex("^[0-9]+\\.[0-9]+$", var.os_minor))
+    error_message = "The os_minor value must look like 10.3."
+  }
+}
+
+variable "distro" {
+  type        = string
+  default     = "rocky10"
+  description = "Which distro to build: the name of a file in distros/ (rocky10.json and so on)."
+  validation {
+    condition     = can(regex("^[a-z][a-z0-9]*$", var.distro))
+    error_message = "The distro value must be the name of a file in distros/, like rocky10."
   }
 }
 
 variable "image_name" {
   type        = string
-  default     = "rocky-{minor}-cis-l{level}-{date}-{time}"
+  default     = ""
   description = <<-EOT
-    Name of the published image. Placeholders: {minor} (e.g. 10.3), {level} (CIS level 1 or 2),
+    Name of the published image. Empty uses the distro's default (distros/<distro>.json), for
+    Rocky 10 rocky-{minor}-cis-l{level}-{date}-{time}. Placeholders: {minor} (e.g. 10.3), {level} (CIS level 1 or 2),
     {date} (YYYYMMDD, UTC), {time} (HHMM, UTC). Everything else is literal. A fixed name
     without {date} and {time} collides with the previous build unless force_deregister = true.
   EOT
   validation {
-    condition     = can(regex("^([A-Za-z0-9._-]|\\{(minor|level|date|time)\\})+$", var.image_name)) && length(var.image_name) <= 80
+    condition     = var.image_name == "" || (can(regex("^([A-Za-z0-9._-]|\\{(minor|level|date|time)\\})+$", var.image_name)) && length(var.image_name) <= 80)
     error_message = "The image_name may only use letters, digits, '.', '_', '-' and the placeholders {minor}, {level}, {date}, {time}, up to 80 characters."
+  }
+}
+
+variable "image_stream" {
+  type        = string
+  default     = ""
+  description = <<-EOT
+    Empty uses the distro's default (distros/<distro>.json), for Rocky 10 rocky10-cis-l{level}.
+    Stream the image belongs to, for the image-channel tags in Prism (README, "Image channels"):
+    lowercase OS and major version, then the profile, hyphen separated. {level} becomes the CIS
+    level. After verify passes the image is tagged image-channel=<stream>-latest.
+  EOT
+  validation {
+    condition = var.image_stream == "" || (
+      can(regex("^[a-z][a-z0-9]*[0-9]-[a-z0-9]+(-[a-z0-9]+)*$", replace(var.image_stream, "{level}", "1")))
+      && length(replace(var.image_stream, "{level}", "1")) <= 40
+      && !can(regex("-(latest|revoked)$", var.image_stream))
+    )
+    error_message = "The image_stream must look like rocky10-cis-l1 (lowercase OS and major version, then the profile; letters, digits and hyphens, {level} allowed), at most 40 characters, and must not end in -latest or -revoked."
   }
 }
 
@@ -68,7 +98,7 @@ variable "cis_level" {
 variable "repo_mirror_url" {
   type        = string
   default     = ""
-  description = "Optional internal mirror equivalent to https://dl.rockylinux.org/pub/rocky. Empty keeps the public mirrorlist."
+  description = "Optional internal mirror of the distro's repositories (for Rocky 10, of https://dl.rockylinux.org/pub/rocky). Empty keeps the public mirrorlist. Set it in the image setup: a mirror serves one distro."
 }
 
 variable "ntp_servers" {

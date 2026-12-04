@@ -1,0 +1,30 @@
+{
+  "id": "rocky10",
+  "label": "Rocky Linux 10",
+  "family": "el",
+  "method": "cloud",
+  "supported": true,
+  "stream": "rocky10-cis-l{level}",
+  "image_name": "rocky-{minor}-cis-l{level}-{date}-{time}",
+  "base": {
+    "dir_url": "https://dl.rockylinux.org/pub/rocky/10/images/x86_64",
+    "dir_url_env": "ROCKY_IMAGE_DIR_URL",
+    "file_regex": "Rocky-10-GenericCloud-LVM-10\\.[0-9]+-[0-9]{8}\\.[0-9]+\\.x86_64\\.qcow2",
+    "minor_regex": "10\\.[0-9]+",
+    "checksum_file": "{file}.CHECKSUM",
+    "checksum_format": "bsd",
+    "signature_file": "{file}.CHECKSUM.asc",
+    "key": "keys/RPM-GPG-KEY-Rocky-10",
+    "fingerprint": "FC226859C0860BF0DDB95B085B106C736FEDFC85"
+  },
+  "repo": {
+    "glob": "rocky*.repo",
+    "baseurl": "dl.rockylinux.org/$contentdir",
+    "mirror_of": "https://dl.rockylinux.org/pub/rocky"
+  },
+  "scap": {
+    "datastreams": ["ssg-rl10-ds.xml", "ssg-rhel10-ds.xml"],
+    "profiles": { "1": "cis_server_l1", "2": "cis" },
+    "tailoring": "scap/tailoring-l{level}.xml"
+  }
+}

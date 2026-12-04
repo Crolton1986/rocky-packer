@@ -1,11 +1,16 @@
 #!/usr/bin/env bash
-# Build, publish and verify the Rocky Linux 10 CIS image on Nutanix AHV.
+# Build, publish and verify a CIS image on Nutanix AHV (Rocky Linux 10 by default; distros/).
 #
-#   ./build.sh [-var-file FILE] [--skip-verify] [--verify-only IMAGE_NAME]
+#   ./build.sh [-var-file FILE]... [--skip-verify] [--verify-only IMAGE_NAME] [--no-promote] [--keep-failed]
+#   ./build.sh -var-file FILE --check   # is this Prism Central ready? (also runs before a build)
 #   CIS_LEVEL=2 ./build.sh ...   # overrides cis_level from the var file
-#   ./build.sh --lint      # fmt, validate and shellcheck only; no Nutanix access needed
+#   ./build.sh --lint      # fmt, validate, shellcheck and tests only; no Nutanix access needed
+#   ./build.sh -var-file FILE --rollback STREAM   # move STREAM-latest back one image
+#   --run-id ID: name of this run's history folder, output/runs/ID (default: UTC timestamp)
+#   -var-file may be given twice, an environment file and an image setup file; the later wins.
 #
-# Needs: bash, curl, gpg, ssh-keygen, unzip, sha256sum. Credentials come from the
+# After verify passes the image is promoted: tagged STREAM-latest (README, "Image channels").
+# Needs: bash, curl, gpg, jq, ssh-keygen, unzip, sha256sum. Credentials come from the
 # environment: NUTANIX_API_KEY (service account) or NUTANIX_USERNAME and NUTANIX_PASSWORD.
 # The Prism Central address goes in the var file (nutanix_endpoint) or NUTANIX_ENDPOINT.
 set -Eeuo pipefail
@@ -13,8 +18,6 @@ set -Eeuo pipefail
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 OUT=${OUTPUT_DIR:-$ROOT/output}
 TOOLS=$ROOT/.tools
-IMAGE_DIR_URL=${ROCKY_IMAGE_DIR_URL:-https://dl.rockylinux.org/pub/rocky/10/images/x86_64}
-ROCKY_FPR=FC226859C0860BF0DDB95B085B106C736FEDFC85      # Rocky Linux 10 release key
 HASHICORP_FPR=C874011F0AB405110D02105534365D9472D7468F  # HashiCorp security key
 
 STEP="starting up"
@@ -26,18 +29,27 @@ step() { STEP=$*; printf -- '--> %s\n' "$*" >&2; }
 trap 'printf "ERROR: line %s: %s (exit %s)\n       while: %s\n" "$LINENO" "$BASH_COMMAND" "$?" "$STEP" >&2' ERR
 need() { command -v "$1" >/dev/null || die "$1 is required"; }
 
-var_file=""; skip_verify=false; verify_only=""; lint=false
+var_files=(); check_only=false; skip_verify=false; verify_only=""; lint=false; promote=true; keep_failed=false
+stream_arg=""; rollback=""; run_id=""
 while [[ $# -gt 0 ]]; do
   case $1 in
-    -var-file|--var-file) var_file=$(cd "$(dirname "$2")" && pwd)/$(basename "$2"); shift 2 ;;
+    -var-file|--var-file) [[ -f ${2:-} ]] || die "var file not found: ${2:-}"
+                          var_files+=("$(cd "$(dirname "$2")" && pwd)/$(basename "$2")"); shift 2 ;;
     --skip-verify) skip_verify=true; shift ;;
     --verify-only) verify_only=$2; shift 2 ;;
     --lint) lint=true; shift ;;
-    -h|--help) sed -n '2,8p' "$0"; exit 0 ;;
+    --no-promote) promote=false; shift ;;
+    --keep-failed) keep_failed=true; shift ;;
+    --stream) stream_arg=$2; shift 2 ;;
+    --rollback) rollback=$2; shift 2 ;;
+    --run-id) run_id=$2; shift 2 ;;
+    --check) check_only=true; shift ;;
+    -h|--help) sed -n '2,15p' "$0"; exit 0 ;;
     *) die "unknown argument $1" ;;
   esac
 done
-for t in curl gpg ssh-keygen unzip sha256sum; do need "$t"; done
+for t in curl gpg jq ssh-keygen unzip sha256sum; do need "$t"; done
+CHANNEL=$ROOT/tools/image-channel.sh
 
 # Service accounts authenticate with an API key. The Nutanix plugin takes it as the
 # password with the fixed username X-ntnx-api-key.
@@ -47,7 +59,125 @@ if [[ -n ${NUTANIX_API_KEY:-} ]]; then
 fi
 
 WORK=$(mktemp -d)
-trap 'rm -rf "$WORK" "$OUT/.keys"' EXIT
+# Packer gets each var file; the scripts and tools read one merged copy (last value wins).
+var_file=""; VAR_ARGS=()
+if [[ ${#var_files[@]} -gt 0 ]]; then
+  var_file=$WORK/vars.pkrvars.hcl
+  for f in "${var_files[@]}"; do VAR_ARGS+=(-var-file="$f"); cat "$f"; echo; done > "$var_file"
+fi
+# var NAME: the last value of NAME in the var file(s), quotes stripped; empty if unset.
+var() { [[ -z $var_file ]] || sed -nE "s/^[[:space:]]*${1}[[:space:]]*=[[:space:]]*\"?([^\"#[:space:]]+)\"?.*/\1/p" "$var_file" | tail -1; }
+# The distro to build (README, "Distros"): distros/<distro>.json says where its base image comes
+# from, which key signs it, its repo files and its SCAP content.
+DISTRO=$(var distro); DISTRO=${DISTRO:-rocky10}
+[[ $DISTRO =~ ^[a-z][a-z0-9]*$ && -f $ROOT/distros/$DISTRO.json ]] \
+  || { rm -rf "$WORK"; die "distro = \"$DISTRO\" in the var file, but there is no distros/$DISTRO.json (have: $(cd "$ROOT/distros" && ls ./*.json | sed 's|^\./||; s|\.json$||' | LC_ALL=C sort | paste -sd' ' -))"; }
+# def FILTER: a value from the distro definition.
+def() { jq -r "$1 // empty" "$ROOT/distros/$DISTRO.json"; }
+# For messages a person copies: the var file option(s) as they were given.
+VAR_HINT=$(for f in ${var_files[@]+"${var_files[@]}"}; do printf -- '--var-file %q ' "$f"; done)
+READY_MARK=""
+BUILT_IMAGE=""; VERIFYING=false; PROMOTED=""; VERIFY_STATE="not run"; DELETED=""
+RUN_DIR=""; STARTED=$(date -u +%Y-%m-%dT%H:%M:%SZ); IMAGE_STREAM=""; IMAGE_NAME=""
+# channel ARGS...: run tools/image-channel.sh against the same Prism Central as Packer.
+channel() { "$CHANNEL" ${var_file:+--var-file "$var_file"} "$@"; }
+
+# Readiness of this Prism Central (README, "Ready to build"): checked once, then remembered in
+# $OUT/.ready/<hash>.json. The hash covers the endpoint, cluster, subnet and credentials, so
+# changing any of them checks again; so does --check, and any failed run after the check.
+ready_hash() {
+  local k
+  { for k in nutanix_endpoint nutanix_port nutanix_insecure cluster_name subnet_name; do
+      printf '%s=%s\n' "$k" "$([[ -z $var_file ]] || sed -nE "s/^[[:space:]]*${k}[[:space:]]*=[[:space:]]*\"?([^\"#[:space:]]+)\"?.*/\1/p" "$var_file" | tail -1)"
+    done
+    printf 'endpoint=%s\nbase=%s\ncred=%s:%s\n' "${NUTANIX_ENDPOINT:-}" "${NUTANIX_API_BASE:-}" "${NUTANIX_USERNAME:-}" "${NUTANIX_PASSWORD:-}"
+  } | sha256sum | cut -c1-32
+}
+# ensure_ready STREAM [force]: use the ready mark, or run the check and write one.
+ensure_ready() {
+  local stream=$1 force=${2:-} mark
+  mark=$OUT/.ready/$(ready_hash).json
+  if [[ -z $force && -f $mark ]]; then
+    if jq -e --arg s "$stream" '.streams | index($s)' "$mark" >/dev/null; then
+      log "Prism Central ready (checked $(jq -r .checked "$mark"); ./build.sh --check to check again)"
+    else
+      step "creating the categories for stream $stream"
+      channel ensure "$stream" || die "could not create the categories for $stream (the account needs Create Category)"
+      jq --arg s "$stream" '.streams += [$s]' "$mark" > "$mark.tmp" && mv "$mark.tmp" "$mark"
+    fi
+    READY_MARK=$mark
+    return 0
+  fi
+  step "checking Prism Central is ready to build on"
+  mkdir -p "$OUT/.ready"
+  rm -f "$mark"
+  local rc=0
+  channel check --json "$stream" > "$WORK/check.json" || rc=$?
+  jq -e 'type == "array"' "$WORK/check.json" >/dev/null 2>&1 || die "the readiness check did not run (see above)"
+  jq -r '.[] | "  \(.status | . + (" " * (5 - length)))  \(.name | . + (" " * (12 - length)))  \(.detail)"' "$WORK/check.json" >&2
+  [[ $rc -eq 0 ]] || die "Prism Central is not ready to build on: fix the fail lines above, then run again (./build.sh ${VAR_HINT}--check checks without building)"
+  jq --arg t "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg s "$stream" \
+    --arg p "$( [[ -z $var_file ]] || sed -nE 's/^[[:space:]]*nutanix_endpoint[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' "$var_file" | tail -1)" \
+    '{checked: $t, prism: $p, streams: [$s], results: .}' "$WORK/check.json" > "$mark"
+  READY_MARK=$mark
+  log "Prism Central ready; remembered in $mark"
+}
+# A build that published an image and then failed verify (or was stopped during it) deletes
+# that image, so only verified images stay in Prism. --keep-failed keeps it for debugging.
+on_exit() {
+  local rc=$?
+  if [[ $rc -ne 0 && $VERIFYING == true && -n $BUILT_IMAGE ]]; then
+    VERIFY_STATE=failed
+    if [[ $keep_failed == true ]]; then
+      DELETED="no (--keep-failed)"; log "kept $BUILT_IMAGE, which did not pass verify (--keep-failed)"
+    elif channel delete "$BUILT_IMAGE"; then
+      DELETED=yes; log "deleted $BUILT_IMAGE, which did not pass verify"
+    else
+      DELETED=failed; log "could not delete $BUILT_IMAGE; remove it in Prism (Images) or with: tools/image-channel.sh delete $BUILT_IMAGE"
+    fi
+  fi
+  # A failed run checks again next time: something about Prism may have changed.
+  [[ $rc -eq 0 || -z $READY_MARK ]] || rm -f "$READY_MARK"
+  [[ -z $RUN_DIR ]] || write_run_record "$rc"
+  rm -rf "$WORK" "$OUT/.keys"
+  exit "$rc"
+}
+
+# History for people and the local UI: output/runs/<id>/ keeps build.log (everything this
+# run printed), run.txt (one key=value per line) and copies of build-info and verify results.
+start_run() {
+  RUN_ID=${run_id:-$(date -u +%Y%m%d-%H%M%S)}
+  [[ $RUN_ID =~ ^[A-Za-z0-9._-]+$ ]] || die "--run-id may only use letters, digits, '.', '_' and '-'"
+  RUN_DIR=$OUT/runs/$RUN_ID
+  mkdir -p "$RUN_DIR"
+  exec > >(tee -a "$RUN_DIR/build.log") 2>&1
+  log "run $RUN_ID, history in $RUN_DIR"
+}
+write_run_record() {
+  local rc=$1 prism=""
+  [[ -z $var_file ]] || prism=$(sed -nE 's/^[[:space:]]*nutanix_endpoint[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' "$var_file" | tail -1)
+  {
+    echo "run_id=$RUN_ID"
+    echo "started=$STARTED"
+    echo "finished=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    echo "result=$([[ $rc -eq 0 ]] && echo passed || echo failed)"
+    [[ $rc -eq 0 ]] || echo "failed_step=$STEP"
+    echo "mode=$(if [[ -n $verify_only ]]; then echo verify-only; else echo build; fi)"
+    echo "prism=${prism:-${NUTANIX_ENDPOINT:-}}"
+    echo "cis_level=${CIS_LEVEL:-}"
+    echo "image_name=${IMAGE_NAME:-}"
+    echo "image_stream=$IMAGE_STREAM"
+    echo "verify=$VERIFY_STATE"
+    echo "promoted=$PROMOTED"
+    [[ -z $DELETED ]] || echo "deleted=$DELETED"
+  } > "$RUN_DIR/run.txt"
+  [[ ! -f $OUT/build-info.txt || $rc -ne 0 ]] || cp "$OUT/build-info.txt" "$RUN_DIR/"
+  [[ $VERIFY_STATE == passed || $VERIFY_STATE == failed ]] || return 0
+  for c in clone_a clone_b; do
+    [[ ! -f $OUT/verify/$c/checks.txt ]] || { mkdir -p "$RUN_DIR/verify/$c"; cp "$OUT/verify/$c/checks.txt" "$OUT/verify/$c/result" "$RUN_DIR/verify/$c/" 2>/dev/null || true; }
+  done
+}
+trap on_exit EXIT
 
 # explain_failure WHAT RC LOGFILE: say what failed, the last Packer step reached, the
 # error lines, and the Nutanix permission or setting that usually causes them.
@@ -125,6 +255,17 @@ $bad
 Fix: git pull (needs .gitattributes), then: git checkout -- scripts hooks scap cloud-init packer"
 }
 
+# enable_hooks with no hooks/*.sh fails inside the builder VM minutes in (50-hooks.sh), so
+# stop before anything starts. hooks/ ships only *.example files.
+check_hooks() {
+  local on hooks
+  [[ -n $var_file ]] || return 0
+  on=$(sed -nE 's/^[[:space:]]*enable_hooks[[:space:]]*=[[:space:]]*"?([a-z]+)"?.*/\1/p' "$var_file" | tail -1)
+  [[ $on == true ]] || return 0
+  hooks=$(find "$ROOT/hooks" -maxdepth 1 -name '*.sh' -type f 2>/dev/null | head -1)
+  [[ -n $hooks ]] || die "enable_hooks = true but hooks/ has no *.sh files (only examples). Copy one, e.g. cp hooks/10-site-ca.sh.example hooks/10-site-ca.sh, or set enable_hooks = false"
+}
+
 log_plugin_version() {
   log "Nutanix plugin: $("$PACKER" plugins installed 2>/dev/null | grep -i nutanix | xargs -n1 basename 2>/dev/null | paste -sd, - || true)"
 }
@@ -157,25 +298,39 @@ ensure_packer() {
   current=$("$PACKER" version | head -1); log "$current ($PACKER)"
 }
 
-# Newest dated GenericCloud-LVM image, checksum signed by the Rocky key.
+# A distro that has a definition but no build path yet stops here, before anything starts.
+check_distro() {
+  [[ $(def .supported) == true ]] \
+    || die "$(def .label) (distro = \"$DISTRO\") is not built yet; see README, \"Distros\". Pick another distro in the image setup."
+}
+
+# Newest base image of the distro, its checksum signed by the distro's key (distros/<distro>.json).
 resolve_base() {
-  local name sum
-  step "finding the newest Rocky image at $IMAGE_DIR_URL"
-  name=$(curl -fsS "$IMAGE_DIR_URL/" \
-    | grep -oE 'Rocky-10-GenericCloud-LVM-10\.[0-9]+-[0-9]{8}\.[0-9]+\.x86_64\.qcow2"' \
-    | tr -d '"' | sort -uV | tail -1)
-  [[ -n $name ]] || die "no GenericCloud-LVM image found at $IMAGE_DIR_URL"
-  step "downloading and verifying the signed CHECKSUM for $name"
-  curl -fsS -o "$WORK/CHECKSUM" "$IMAGE_DIR_URL/$name.CHECKSUM"
-  curl -fsS -o "$WORK/CHECKSUM.asc" "$IMAGE_DIR_URL/$name.CHECKSUM.asc"
-  gpg_verify "$ROOT/keys/RPM-GPG-KEY-Rocky-10" "$ROCKY_FPR" "$WORK/CHECKSUM.asc" "$WORK/CHECKSUM" \
-    || die "CHECKSUM signature for $name did not verify against the Rocky 10 key"
-  sum=$(awk -v n="($name)" '$1 == "SHA256" && $2 == n {print $4}' "$WORK/CHECKSUM")
-  [[ $sum =~ ^[0-9a-f]{64}$ ]] || die "no SHA256 for $name in CHECKSUM"
+  local dir env name sum minor sumfile sigfile label
+  label=$(def .label); env=$(def .base.dir_url_env)
+  dir=$(def .base.dir_url); [[ -z $env || -z ${!env:-} ]] || dir=${!env}
+  step "finding the newest $label base image at $dir"
+  name=$(curl -fsS "$dir/" | grep -oE "$(def .base.file_regex)\"" | tr -d '"' | sort -uV | tail -1)
+  [[ -n $name ]] || die "no image matching $(def .base.file_regex) at $dir"
+  sumfile=$(def .base.checksum_file); sumfile=${sumfile//\{file\}/$name}
+  sigfile=$(def .base.signature_file); sigfile=${sigfile//\{file\}/$name}
+  step "downloading and verifying the signed checksum for $name"
+  curl -fsS -o "$WORK/CHECKSUM" "$dir/$sumfile"
+  curl -fsS -o "$WORK/CHECKSUM.asc" "$dir/$sigfile"
+  gpg_verify "$ROOT/$(def .base.key)" "$(def .base.fingerprint)" "$WORK/CHECKSUM.asc" "$WORK/CHECKSUM" \
+    || die "$sumfile did not verify against the $label key ($(def .base.key))"
+  case $(def .base.checksum_format) in
+    bsd) sum=$(awk -v n="($name)" '$1 == "SHA256" && $2 == n {print $4}' "$WORK/CHECKSUM") ;;
+    gnu) sum=$(awk -v n="$name" '$2 == n || $2 == "*" n {print $1}' "$WORK/CHECKSUM") ;;
+    *) die "distros/$DISTRO.json: checksum_format must be bsd or gnu" ;;
+  esac
+  [[ $sum =~ ^[0-9a-f]{64}$ ]] || die "no SHA256 for $name in $sumfile"
+  minor=$(grep -oE "$(def .base.minor_regex)" <<<"$name" | head -1)
+  [[ -n $minor ]] || die "no release matching $(def .base.minor_regex) in $name"
   BASE_NAME=$name
-  BASE_URL=$IMAGE_DIR_URL/$name
+  BASE_URL=$dir/$name
   BASE_SHA=$sum
-  ROCKY_MINOR=$(sed -E 's/.*-(10\.[0-9]+)-.*/\1/' <<<"$name")
+  OS_MINOR=$minor
   log "base $name (sha256 $sum, signature OK)"
 }
 
@@ -200,20 +355,47 @@ run_build() {
   run_packer "installing Packer plugins for the build template" init -upgrade "$ROOT/packer/build"
   log_plugin_version
   rm -rf "$OUT/build"
-  run_packer "building the image (create builder VM, provision, CIS hardening, publish to Prism image service)" build -timestamp-ui ${var_file:+-var-file="$var_file"} "${KEY_ARGS[@]}" ${LEVEL_ARGS[@]+"${LEVEL_ARGS[@]}"} \
+  run_packer "building the image (create builder VM, provision, CIS hardening, publish to Prism image service)" build -timestamp-ui ${VAR_ARGS[@]+"${VAR_ARGS[@]}"} "${KEY_ARGS[@]}" ${LEVEL_ARGS[@]+"${LEVEL_ARGS[@]}"} \
     -var "output_dir=$OUT" -var "base_image_url=$BASE_URL" -var "base_image_sha256=$BASE_SHA" \
-    -var "rocky_minor=$ROCKY_MINOR" -var "image_date=$date" -var "image_time=$time" "$ROOT/packer/build"
+    -var "distro=$DISTRO" -var "os_minor=$OS_MINOR" -var "image_date=$date" -var "image_time=$time" "$ROOT/packer/build"
   IMAGE_NAME=$(grep -oE '"image_name": *"[^"]+"' "$OUT/packer-manifest.json" | tail -1 | cut -d'"' -f4)
   [[ -n $IMAGE_NAME ]] || die "image name not found in packer-manifest.json"
-  log "published $IMAGE_NAME"
+  BUILT_IMAGE=$IMAGE_NAME
+  IMAGE_STREAM=$(jq -r '.builds[-1].custom_data.image_stream // empty' "$OUT/packer-manifest.json")
+  [[ -n $IMAGE_STREAM ]] || die "image_stream not found in packer-manifest.json"
+  log "published $IMAGE_NAME (stream $IMAGE_STREAM)"
+}
+
+# Stream for --verify-only, where there is no fresh manifest: --stream, else image_stream from
+# the var file, else the distro's default (distros/<distro>.json), as packer/build does.
+default_stream() {
+  local s level
+  [[ -z $stream_arg ]] || { printf '%s' "$stream_arg"; return; }
+  level=${CIS_LEVEL:-}
+  [[ -n $level || -z $var_file ]] || level=$(sed -nE 's/^[[:space:]]*cis_level[[:space:]]*=[[:space:]]*([12]).*/\1/p' "$var_file" | tail -1)
+  [[ -z $var_file ]] || s=$(sed -nE 's/^[[:space:]]*image_stream[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' "$var_file" | tail -1)
+  s=${s:-$(def .stream)}
+  printf '%s' "${s//\{level\}/${level:-1}}"
+}
+
+run_promote() {
+  if [[ $promote != true ]]; then PROMOTED="no (--no-promote)"; log "not promoting $IMAGE_NAME (--no-promote)"; return; fi
+  step "promoting $IMAGE_NAME to $IMAGE_STREAM-latest (Prism categories)"
+  if ! channel promote "$IMAGE_STREAM" "$IMAGE_NAME"; then
+    PROMOTED=failed
+    write_info
+    die "verify passed but promotion failed (see above). $IMAGE_NAME stays in Prism. Retry with: tools/image-channel.sh ${VAR_HINT}promote $IMAGE_STREAM $IMAGE_NAME"
+  fi
+  PROMOTED=yes
 }
 
 run_verify() {
   local a b
+  VERIFYING=true
   rm -rf "$OUT/verify"
   run_packer "installing Packer plugins for the verify template" init -upgrade "$ROOT/packer/verify"
   log_plugin_version
-  run_packer "verifying the image (boot two clones from the published image and run checks)" build -timestamp-ui ${var_file:+-var-file="$var_file"} "${KEY_ARGS[@]}" ${LEVEL_ARGS[@]+"${LEVEL_ARGS[@]}"} \
+  run_packer "verifying the image (boot two clones from the published image and run checks)" build -timestamp-ui ${VAR_ARGS[@]+"${VAR_ARGS[@]}"} "${KEY_ARGS[@]}" ${LEVEL_ARGS[@]+"${LEVEL_ARGS[@]}"} \
     -var "output_dir=$OUT" -var "image_name=$IMAGE_NAME" "$ROOT/packer/verify"
   step "reading verify results from $OUT/verify"
   for c in clone_a clone_b; do
@@ -224,6 +406,7 @@ run_verify() {
   [[ -n $a && $a != "$b" ]] || die "clones share machine-id '$a'; generalize did not work"
   [[ $(cat "$OUT/verify/clone_a/hostkey") != $(cat "$OUT/verify/clone_b/hostkey") ]] \
     || die "clones share an SSH host key"
+  VERIFYING=false; VERIFY_STATE=passed
   log "verify passed: both clones PASS, machine-ids and host keys differ"
 }
 
@@ -236,10 +419,35 @@ write_info() {
     echo "base_image=${BASE_NAME:-}"
     echo "base_image_sha256=${BASE_SHA:-}"
     echo "verify=$([[ $skip_verify == true ]] && echo skipped || echo passed)"
+    echo "image_stream=$IMAGE_STREAM"
+    echo "promoted=$PROMOTED"
   } > "$OUT/build-info.txt"
-  (cd "$OUT" && find . -type f ! -name 'SHA256SUMS*' ! -path './.keys/*' -print0 | sort -z \
+  (cd "$OUT" && find . -type f ! -name 'SHA256SUMS*' ! -path './.keys/*' ! -path './runs/*' -print0 | sort -z \
     | xargs -0 sha256sum > "$WORK/sums" && mv "$WORK/sums" SHA256SUMS)
   log "artifacts in $OUT (build-info.txt, build/, verify/, SHA256SUMS)"
+}
+
+# Every distros/*.json parses and names itself; one marked supported has everything the
+# scripts and templates read, and its key file holds the fingerprint it names.
+check_distro_files() {
+  local f id fpr home
+  for f in "$ROOT"/distros/*.json; do
+    id=$(basename "$f" .json)
+    jq -e --arg id "$id" '.id == $id and (.label | type == "string") and (.family | IN("el", "ubuntu"))
+      and (.method | IN("cloud", "iso")) and (.supported | type == "boolean")' "$f" >/dev/null \
+      || die "distros/$id.json: needs id ($id), label, family (el or ubuntu), method (cloud or iso) and supported"
+    jq -e '.supported | not' "$f" >/dev/null && continue
+    jq -e '([.stream, .image_name, .base.dir_url, .base.file_regex, .base.minor_regex, .base.checksum_file,
+            .base.signature_file, .base.key, .base.fingerprint, .repo.glob, .repo.baseurl, .scap.tailoring,
+            .scap.profiles["1"], .scap.profiles["2"], .scap.datastreams[0]] | all(type == "string" and length > 0))
+          and (.base.checksum_format | IN("bsd", "gnu"))' "$f" >/dev/null \
+      || die "distros/$id.json is marked supported but is missing a field (see docs/DESIGN.md, \"Distros\")"
+    home=$WORK/gnupg-lint-$id; mkdir -m 700 "$home"
+    gpg --homedir "$home" --batch -q --import "$ROOT/$(jq -r .base.key "$f")" 2>/dev/null
+    fpr=$(gpg --homedir "$home" --batch --with-colons --fingerprint 2>/dev/null | awk -F: '$1 == "fpr" {print $10; exit}')
+    [[ $fpr == "$(jq -r .base.fingerprint "$f")" ]] || die "distros/$id.json: $(jq -r .base.key "$f") has fingerprint ${fpr:-none}, not the one named"
+  done
+  log "distro definitions OK"
 }
 
 # Static checks with placeholder values. Plugin download still needs github.com.
@@ -252,24 +460,50 @@ run_lint() {
                 -var "ssh_public_key=$(cat "$k.pub")")
   export NUTANIX_ENDPOINT=${NUTANIX_ENDPOINT:-pc.example.invalid}
   export NUTANIX_USERNAME=${NUTANIX_USERNAME:-lint} NUTANIX_PASSWORD=${NUTANIX_PASSWORD:-lint}
+  step "lint: distro definitions (distros/*.json)"
+  check_distro_files
   run_packer "lint: packer fmt" fmt -check -recursive -diff "$ROOT/packer"
   run_packer "lint: packer init" init "$ROOT/packer/build" >/dev/null
   run_packer "lint: validate build template (CIS level 1)" validate "${common[@]}" -var base_image_url=https://example.invalid/base.qcow2 \
-    -var "base_image_sha256=$sha" -var rocky_minor=10.0 "$ROOT/packer/build"
+    -var "base_image_sha256=$sha" -var os_minor=10.0 "$ROOT/packer/build"
   run_packer "lint: validate build template (CIS level 2)" validate "${common[@]}" -var cis_level=2 -var base_image_url=https://example.invalid/base.qcow2 \
-    -var "base_image_sha256=$sha" -var rocky_minor=10.0 "$ROOT/packer/build"
+    -var "base_image_sha256=$sha" -var os_minor=10.0 "$ROOT/packer/build"
   run_packer "lint: validate verify template" validate "${common[@]}" -var image_name=lint "$ROOT/packer/verify"
   cmp -s "$ROOT/packer/build/connection.pkr.hcl" "$ROOT/packer/verify/connection.pkr.hcl" \
     || die "packer/build/connection.pkr.hcl and packer/verify/connection.pkr.hcl differ"
   if command -v shellcheck >/dev/null; then
-    (cd "$ROOT" && shellcheck -x build.sh scripts/*/*.sh) && log "shellcheck OK"
+    # Warnings and errors fail lint. Before, `( ... ) && log` hid the exit code from set -e, so
+    # findings were printed and lint passed anyway.
+    step "lint: shellcheck"
+    (cd "$ROOT" && shellcheck -x --severity=warning build.sh scripts/*/*.sh tools/*.sh tests/*.sh) \
+      || die "shellcheck found problems (above)"
+    log "shellcheck OK"
   else
     log "shellcheck not installed, skipped"
+  fi
+  if command -v python3 >/dev/null; then
+    step "lint: image channel tests against the mock Prism Central (tests/image-channel.test.sh)"
+    "$ROOT/tests/image-channel.test.sh" || die "image channel tests failed"
+    step "lint: build.sh and build.ps1 end to end with a fake packer (tests/wrapper.test.sh)"
+    "$ROOT/tests/wrapper.test.sh" || die "wrapper tests failed"
+    step "lint: local web UI against the mock Prism Central (tests/ui.test.sh, needs pwsh and Pode)"
+    "$ROOT/tests/ui.test.sh" || die "UI tests failed"
+  else
+    log "python3 not installed, image channel and wrapper tests skipped"
   fi
   log "lint passed"
 }
 
+if [[ -n $rollback ]]; then
+  step "rolling back $rollback"
+  channel rollback "$rollback"
+  exit 0
+fi
 mkdir -p "$OUT"
+if [[ $check_only == true ]]; then ensure_ready "$(default_stream)" force; exit 0; fi
+[[ $lint == true ]] || start_run
+[[ $lint == true || -n $verify_only ]] || { check_distro; check_hooks; }
+[[ $lint == true ]] || ensure_ready "$(default_stream)"
 ensure_packer
 check_plugin_constraint
 check_line_endings
@@ -277,9 +511,15 @@ if [[ $lint == true ]]; then run_lint; exit 0; fi
 make_key
 if [[ -n $verify_only ]]; then
   IMAGE_NAME=$verify_only
+  IMAGE_STREAM=$(default_stream)
 else
   resolve_base
   run_build
 fi
-[[ $skip_verify == true ]] || run_verify
+if [[ $skip_verify == true ]]; then
+  PROMOTED="no (verify skipped)"; VERIFY_STATE=skipped
+else
+  run_verify
+  run_promote
+fi
 write_info

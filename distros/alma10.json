@@ -1,0 +1,7 @@
+{
+  "id": "alma10",
+  "label": "AlmaLinux 10",
+  "family": "el",
+  "method": "iso",
+  "supported": false
+}

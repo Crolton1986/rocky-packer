@@ -130,3 +130,33 @@ Cause: `/tmp` is mounted `noexec` (CIS) from the first reboot on, and Packer's s
 provisioner uploads its script to `/tmp` and, by default, executes it directly. Every shell
 provisioner in the build template must set `execute_command` so the script runs through
 `bash` (`local.sudo_exec` or `local.user_exec`).
+
+## Image lookup exits 3: several images are latest
+
+`tools/image-channel.sh latest <stream>` exits 3 when more than one image carries
+`<stream>-latest`. That happens for a few seconds during every promotion, and stays that way
+if a promotion or rollback was interrupted. Retry after a minute. If it persists, re-run the
+promotion that was in progress (`promote <stream> <image>`, or `--rollback <stream>`); it
+finishes where it stopped. Don't fix it by hand in Prism unless you know which image should
+win.
+
+## Readiness check: `N subnets are named 'x'`
+
+Prism allows two subnets with the same name. Packer picks one of them, which may not be the one
+with DHCP, and the build fails much later with `Timeout waiting for SSH`. The readiness check
+(`--check`) counts subnets with your `subnet_name` on your `cluster_name` and fails on more
+than one. Rename one in Prism. The same name on two different clusters is fine.
+
+## Readiness check passed but the build fails on permissions
+
+The check proves the account can view clusters, subnets, images and categories and create
+categories. It cannot prove Create Virtual Machine or Update Image without making one, so those
+show up in the build (with a hint) or at the first promote. The failed run clears the ready
+mark, so the next run checks again.
+
+## Promote fails with "not allowed by the schema: [\"vmExtId\"]"
+
+Tagging an image is a read-then-write of the whole image. Images Packer publishes come from the
+builder VM's disk, and Prism reads them back with `source.vmExtId`, a field its own update
+schema rejects (HTTP 400). The tools drop that field before writing. Versions before that fix
+failed every promote of a freshly built image; update and run the printed retry command.

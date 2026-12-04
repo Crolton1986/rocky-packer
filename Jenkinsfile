@@ -1,5 +1,8 @@
 // Monthly rebuild of the Rocky Linux 10 CIS image. Needs a Linux agent with bash, curl,
-// gpg, ssh-keygen, unzip and network access to Prism Central and the internet.
+// gpg, jq, ssh-keygen, unzip and network access to Prism Central and the internet.
+// After verify passes, the image is tagged <stream>-latest in Prism (README, "Image channels").
+// One job per Prism Central: each job's rocky-pkrvars file names its Prism Central, and
+// tagging works the same on every one.
 //
 // Jenkins credentials (IDs are examples, rename to suit):
 //   nutanix-api-key   Secret text             -> NUTANIX_API_KEY (Prism Central service account)
@@ -17,7 +20,8 @@ pipeline {
   }
   parameters {
     choice(name: 'CIS_LEVEL', choices: ['1', '2'], description: 'CIS Server level')
-    booleanParam(name: 'SKIP_VERIFY', defaultValue: false, description: 'Skip the clone verify step')
+    booleanParam(name: 'SKIP_VERIFY', defaultValue: false, description: 'Skip the clone verify step (also skips promotion)')
+    booleanParam(name: 'PROMOTE', defaultValue: true, description: 'Tag the image <stream>-latest after verify passes')
   }
   stages {
     stage('Lint') {
@@ -40,6 +44,7 @@ pipeline {
             # export NUTANIX_USERNAME="$NUTANIX_USR" NUTANIX_PASSWORD="$NUTANIX_PSW"
             args="-var-file $PKRVARS"
             [ "$SKIP_VERIFY" = true ] && args="$args --skip-verify"
+            [ "$PROMOTE" = true ] || args="$args --no-promote"
             ./build.sh $args
           '''
         }
