@@ -29,6 +29,8 @@ sed 's/cluster-01/cluster-99/' "$WORK/site.pkrvars.hcl" > "$WORK/badcluster.pkrv
 grep -v cluster_name "$WORK/site.pkrvars.hcl" > "$WORK/env.pkrvars.hcl"
 printf 'cluster_name = "cluster-01"\ncis_level = 1\nimage_stream = "rocky10-cis-l{level}"\n' > "$WORK/setup.pkrvars.hcl"
 printf 'enable_hooks = true\n' > "$WORK/hooks.pkrvars.hcl"
+# The same two files in a folder with a space, as on a Windows profile path.
+mkdir -p "$WORK/my files" && cp "$WORK/env.pkrvars.hcl" "$WORK/setup.pkrvars.hcl" "$WORK/my files/"
 printf 'distro = "ubuntu2404"\n' > "$WORK/notyet.pkrvars.hcl"
 printf 'distro = "plan9"\n' > "$WORK/nodistro.pkrvars.hcl"
 last() { cat "$FAKE_LAST"; }
@@ -37,16 +39,16 @@ marks() { find "$OUTPUT_DIR/.ready" -name '*.json' 2>/dev/null | wc -l | tr -d '
 
 run_suite() {
   local kind=$1; shift
-  local -a w=("$@") vf nopromote keepfailed rollback runid check badvf twovf hooksvf notyetvf nodistrovf skipverify
+  local -a w=("$@") vf nopromote keepfailed rollback runid check badvf twovf hooksvf notyetvf nodistrovf skipverify spacevf
   if [[ $kind == bash ]]; then
-    skipverify=(--skip-verify)
+    skipverify=(--skip-verify); spacevf=(-var-file "$WORK/my files/env.pkrvars.hcl" -var-file "$WORK/my files/setup.pkrvars.hcl")
     vf=(-var-file "$WORK/site.pkrvars.hcl"); nopromote=(--no-promote); keepfailed=(--keep-failed); rollback=(--rollback); runid=(--run-id)
     check=(--check); badvf=(-var-file "$WORK/badcluster.pkrvars.hcl"); twovf=(-var-file "$WORK/env.pkrvars.hcl" -var-file "$WORK/setup.pkrvars.hcl")
     hooksvf=(-var-file "$WORK/site.pkrvars.hcl" -var-file "$WORK/hooks.pkrvars.hcl")
     notyetvf=(-var-file "$WORK/site.pkrvars.hcl" -var-file "$WORK/notyet.pkrvars.hcl")
     nodistrovf=(-var-file "$WORK/site.pkrvars.hcl" -var-file "$WORK/nodistro.pkrvars.hcl")
   else
-    skipverify=(-SkipVerify)
+    skipverify=(-SkipVerify); spacevf=(-VarFile "$WORK/my files/env.pkrvars.hcl,$WORK/my files/setup.pkrvars.hcl")
     vf=(-VarFile "$WORK/site.pkrvars.hcl"); nopromote=(-NoPromote); keepfailed=(-KeepFailed); rollback=(-Rollback); runid=(-RunId)
     check=(-Check); badvf=(-VarFile "$WORK/badcluster.pkrvars.hcl"); twovf=(-VarFile "$WORK/env.pkrvars.hcl,$WORK/setup.pkrvars.hcl")
     hooksvf=(-VarFile "$WORK/site.pkrvars.hcl,$WORK/hooks.pkrvars.hcl")
@@ -90,15 +92,20 @@ run_suite() {
   # The mock fails every PUT on the next image name the fake packer makes; it can't know the
   # name in advance, so fail the old latest's PUT instead: step 2 fails and step 1 is undone.
   fault "{\"fail_put\": \"$second\"}"
-  t "promotion failure fails the build" 1 "${w[@]}" "${vf[@]}"
+  t "promotion failure fails the build" 1 "${w[@]}" "${spacevf[@]}"
   fault '{}'
   local third; third=$(last)
   is "image kept, tags undone" none "$(state "$third")"
   is "second image still sole latest" "latest 1" "$(state "$second") $(latest_count)"
   is "retry command printed" 1 "$(cat "$WORK/err" "$WORK/out" | grep -c "promote $S $third")"
+  # The printed command must run as printed: both var files, paths with a space.
+  local retry; retry=$(cat "$WORK/err" "$WORK/out" | grep -o 'Retry with: .*' | head -1 | sed 's/^Retry with: //')
+  if [[ $kind == bash ]]; then t "retry command runs as printed" 0 bash -c "cd '$ROOT' && $retry"
+  else t "retry command runs as printed" 0 pwsh -NoProfile -c "Set-Location '$ROOT'; $retry; exit \$LASTEXITCODE"; fi
+  is "third image latest after the retry" "latest verified 1" "$(state "$third") $(state "$second") $(latest_count)"
 
   t "rollback" 0 "${w[@]}" "${vf[@]}" "${rollback[@]}" "$S"
-  is "second revoked, first latest again" "revoked latest 1" "$(state "$second") $(state "$first") $(latest_count)"
+  is "third revoked, second latest again" "revoked latest 1" "$(state "$third") $(state "$second") $(latest_count)"
 
   t "check alone" 0 "${w[@]}" "${vf[@]}" "${check[@]}"
   is "check lists cluster and subnet, writes the mark" "1 1 1" "$(said 'cluster-01 found') $(said 'build-subnet found') $(marks)"

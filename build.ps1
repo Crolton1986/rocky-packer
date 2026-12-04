@@ -309,6 +309,13 @@ function Get-DefaultStream {
   $s.Replace('{level}', $(if ($level) { $level } else { '1' }))
 }
 
+# For messages a person copies: one quoted, comma-separated -VarFile. PowerShell refuses the
+# parameter given twice, and paths may hold spaces.
+function Get-VarFileHint {
+  $f = @($VarFile | Where-Object { $_ })
+  if ($f) { "-VarFile ""$($f -join ',')"" " } else { '' }
+}
+
 function Get-VarFileArgs { @($VarFile | Where-Object { $_ } | ForEach-Object { "-var-file=$((Resolve-Path $_).Path)" }) }
 
 # Readiness of this Prism Central (README, "Ready to build"): checked once, then remembered in
@@ -332,7 +339,7 @@ function Assert-Ready([string]$ForStream, [switch]$Force) {
   $r = Test-IcReady -VarFile $VarFile -Streams $ForStream
   $r.Results | ForEach-Object { Write-Host ('  {0,-5}  {1,-12}  {2}' -f $_.status, $_.name, $_.detail) -ForegroundColor $(if ($_.status -eq 'fail') { 'Red' } else { 'Gray' }) }
   if (-not $r.Ready) {
-    $vf = (@($VarFile | Where-Object { $_ } | ForEach-Object { "-VarFile $_ " }) -join '')
+    $vf = (Get-VarFileHint)
     Die "Prism Central is not ready to build on: fix the fail lines above, then run again (./build.ps1 ${vf}-Check checks without building)"
   }
   Save-IcReadyMark $Out $hash @($ForStream) $r.Results (Get-IcVarValue $VarFile 'nutanix_endpoint')
@@ -476,7 +483,7 @@ try {
       try { Invoke-IcPromote -Conn (New-IcConnection -VarFile $VarFile) -Stream $imageStream -Name $imageName }
       catch {
         $script:Promoted = 'failed'
-        $vf = (@($VarFile | Where-Object { $_ } | ForEach-Object { "-VarFile $_ " }) -join '')
+        $vf = (Get-VarFileHint)
         Die "verify passed but promotion failed: $($_.Exception.Message). $imageName stays in Prism. Retry with: ./tools/ImageChannel.ps1 ${vf}promote $imageStream $imageName"
       }
       $script:Promoted = 'yes'

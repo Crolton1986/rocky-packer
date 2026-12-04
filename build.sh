@@ -75,7 +75,7 @@ DISTRO=$(var distro); DISTRO=${DISTRO:-rocky10}
 # def FILTER: a value from the distro definition.
 def() { jq -r "$1 // empty" "$ROOT/distros/$DISTRO.json"; }
 # For messages a person copies: the var file option(s) as they were given.
-VAR_HINT=$(for f in ${var_files[@]+"${var_files[@]}"}; do printf -- '--var-file %s ' "$f"; done)
+VAR_HINT=$(for f in ${var_files[@]+"${var_files[@]}"}; do printf -- '--var-file %q ' "$f"; done)
 READY_MARK=""
 BUILT_IMAGE=""; VERIFYING=false; PROMOTED=""; VERIFY_STATE="not run"; DELETED=""
 RUN_DIR=""; STARTED=$(date -u +%Y-%m-%dT%H:%M:%SZ); IMAGE_STREAM=""; IMAGE_NAME=""
