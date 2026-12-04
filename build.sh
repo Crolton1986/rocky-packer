@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build, publish and verify the Rocky Linux 10 CIS image on Nutanix AHV.
+# Build, publish and verify a CIS image on Nutanix AHV (Rocky Linux 10 by default; distros/).
 #
 #   ./build.sh [-var-file FILE]... [--skip-verify] [--verify-only IMAGE_NAME] [--no-promote] [--keep-failed]
 #   ./build.sh -var-file FILE --check   # is this Prism Central ready? (also runs before a build)
@@ -18,8 +18,6 @@ set -Eeuo pipefail
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 OUT=${OUTPUT_DIR:-$ROOT/output}
 TOOLS=$ROOT/.tools
-IMAGE_DIR_URL=${ROCKY_IMAGE_DIR_URL:-https://dl.rockylinux.org/pub/rocky/10/images/x86_64}
-ROCKY_FPR=FC226859C0860BF0DDB95B085B106C736FEDFC85      # Rocky Linux 10 release key
 HASHICORP_FPR=C874011F0AB405110D02105534365D9472D7468F  # HashiCorp security key
 
 STEP="starting up"
@@ -67,6 +65,15 @@ if [[ ${#var_files[@]} -gt 0 ]]; then
   var_file=$WORK/vars.pkrvars.hcl
   for f in "${var_files[@]}"; do VAR_ARGS+=(-var-file="$f"); cat "$f"; echo; done > "$var_file"
 fi
+# var NAME: the last value of NAME in the var file(s), quotes stripped; empty if unset.
+var() { [[ -z $var_file ]] || sed -nE "s/^[[:space:]]*${1}[[:space:]]*=[[:space:]]*\"?([^\"#[:space:]]+)\"?.*/\1/p" "$var_file" | tail -1; }
+# The distro to build (README, "Distros"): distros/<distro>.json says where its base image comes
+# from, which key signs it, its repo files and its SCAP content.
+DISTRO=$(var distro); DISTRO=${DISTRO:-rocky10}
+[[ $DISTRO =~ ^[a-z][a-z0-9]*$ && -f $ROOT/distros/$DISTRO.json ]] \
+  || { rm -rf "$WORK"; die "distro = \"$DISTRO\" in the var file, but there is no distros/$DISTRO.json (have: $(cd "$ROOT/distros" && ls ./*.json | sed 's|^\./||; s|\.json$||' | paste -sd' ' -))"; }
+# def FILTER: a value from the distro definition.
+def() { jq -r "$1 // empty" "$ROOT/distros/$DISTRO.json"; }
 # For messages a person copies: the var file option(s) as they were given.
 VAR_HINT=$(for f in ${var_files[@]+"${var_files[@]}"}; do printf -- '--var-file %s ' "$f"; done)
 READY_MARK=""
@@ -291,25 +298,39 @@ ensure_packer() {
   current=$("$PACKER" version | head -1); log "$current ($PACKER)"
 }
 
-# Newest dated GenericCloud-LVM image, checksum signed by the Rocky key.
+# A distro that has a definition but no build path yet stops here, before anything starts.
+check_distro() {
+  [[ $(def .supported) == true ]] \
+    || die "$(def .label) (distro = \"$DISTRO\") is not built yet; see README, \"Distros\". Pick another distro in the image setup."
+}
+
+# Newest base image of the distro, its checksum signed by the distro's key (distros/<distro>.json).
 resolve_base() {
-  local name sum
-  step "finding the newest Rocky image at $IMAGE_DIR_URL"
-  name=$(curl -fsS "$IMAGE_DIR_URL/" \
-    | grep -oE 'Rocky-10-GenericCloud-LVM-10\.[0-9]+-[0-9]{8}\.[0-9]+\.x86_64\.qcow2"' \
-    | tr -d '"' | sort -uV | tail -1)
-  [[ -n $name ]] || die "no GenericCloud-LVM image found at $IMAGE_DIR_URL"
-  step "downloading and verifying the signed CHECKSUM for $name"
-  curl -fsS -o "$WORK/CHECKSUM" "$IMAGE_DIR_URL/$name.CHECKSUM"
-  curl -fsS -o "$WORK/CHECKSUM.asc" "$IMAGE_DIR_URL/$name.CHECKSUM.asc"
-  gpg_verify "$ROOT/keys/RPM-GPG-KEY-Rocky-10" "$ROCKY_FPR" "$WORK/CHECKSUM.asc" "$WORK/CHECKSUM" \
-    || die "CHECKSUM signature for $name did not verify against the Rocky 10 key"
-  sum=$(awk -v n="($name)" '$1 == "SHA256" && $2 == n {print $4}' "$WORK/CHECKSUM")
-  [[ $sum =~ ^[0-9a-f]{64}$ ]] || die "no SHA256 for $name in CHECKSUM"
+  local dir env name sum minor sumfile sigfile label
+  label=$(def .label); env=$(def .base.dir_url_env)
+  dir=$(def .base.dir_url); [[ -z $env || -z ${!env:-} ]] || dir=${!env}
+  step "finding the newest $label base image at $dir"
+  name=$(curl -fsS "$dir/" | grep -oE "$(def .base.file_regex)\"" | tr -d '"' | sort -uV | tail -1)
+  [[ -n $name ]] || die "no image matching $(def .base.file_regex) at $dir"
+  sumfile=$(def .base.checksum_file); sumfile=${sumfile//\{file\}/$name}
+  sigfile=$(def .base.signature_file); sigfile=${sigfile//\{file\}/$name}
+  step "downloading and verifying the signed checksum for $name"
+  curl -fsS -o "$WORK/CHECKSUM" "$dir/$sumfile"
+  curl -fsS -o "$WORK/CHECKSUM.asc" "$dir/$sigfile"
+  gpg_verify "$ROOT/$(def .base.key)" "$(def .base.fingerprint)" "$WORK/CHECKSUM.asc" "$WORK/CHECKSUM" \
+    || die "$sumfile did not verify against the $label key ($(def .base.key))"
+  case $(def .base.checksum_format) in
+    bsd) sum=$(awk -v n="($name)" '$1 == "SHA256" && $2 == n {print $4}' "$WORK/CHECKSUM") ;;
+    gnu) sum=$(awk -v n="$name" '$2 == n || $2 == "*" n {print $1}' "$WORK/CHECKSUM") ;;
+    *) die "distros/$DISTRO.json: checksum_format must be bsd or gnu" ;;
+  esac
+  [[ $sum =~ ^[0-9a-f]{64}$ ]] || die "no SHA256 for $name in $sumfile"
+  minor=$(grep -oE "$(def .base.minor_regex)" <<<"$name" | head -1)
+  [[ -n $minor ]] || die "no release matching $(def .base.minor_regex) in $name"
   BASE_NAME=$name
-  BASE_URL=$IMAGE_DIR_URL/$name
+  BASE_URL=$dir/$name
   BASE_SHA=$sum
-  ROCKY_MINOR=$(sed -E 's/.*-(10\.[0-9]+)-.*/\1/' <<<"$name")
+  OS_MINOR=$minor
   log "base $name (sha256 $sum, signature OK)"
 }
 
@@ -336,7 +357,7 @@ run_build() {
   rm -rf "$OUT/build"
   run_packer "building the image (create builder VM, provision, CIS hardening, publish to Prism image service)" build -timestamp-ui ${VAR_ARGS[@]+"${VAR_ARGS[@]}"} "${KEY_ARGS[@]}" ${LEVEL_ARGS[@]+"${LEVEL_ARGS[@]}"} \
     -var "output_dir=$OUT" -var "base_image_url=$BASE_URL" -var "base_image_sha256=$BASE_SHA" \
-    -var "rocky_minor=$ROCKY_MINOR" -var "image_date=$date" -var "image_time=$time" "$ROOT/packer/build"
+    -var "distro=$DISTRO" -var "os_minor=$OS_MINOR" -var "image_date=$date" -var "image_time=$time" "$ROOT/packer/build"
   IMAGE_NAME=$(grep -oE '"image_name": *"[^"]+"' "$OUT/packer-manifest.json" | tail -1 | cut -d'"' -f4)
   [[ -n $IMAGE_NAME ]] || die "image name not found in packer-manifest.json"
   BUILT_IMAGE=$IMAGE_NAME
@@ -346,14 +367,14 @@ run_build() {
 }
 
 # Stream for --verify-only, where there is no fresh manifest: --stream, else image_stream from
-# the var file, else the template default. Keep the default in step with variables.pkr.hcl.
+# the var file, else the distro's default (distros/<distro>.json), as packer/build does.
 default_stream() {
   local s level
   [[ -z $stream_arg ]] || { printf '%s' "$stream_arg"; return; }
   level=${CIS_LEVEL:-}
   [[ -n $level || -z $var_file ]] || level=$(sed -nE 's/^[[:space:]]*cis_level[[:space:]]*=[[:space:]]*([12]).*/\1/p' "$var_file" | tail -1)
   [[ -z $var_file ]] || s=$(sed -nE 's/^[[:space:]]*image_stream[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' "$var_file" | tail -1)
-  s=${s:-rocky10-cis-l{level\}}
+  s=${s:-$(def .stream)}
   printf '%s' "${s//\{level\}/${level:-1}}"
 }
 
@@ -406,6 +427,29 @@ write_info() {
   log "artifacts in $OUT (build-info.txt, build/, verify/, SHA256SUMS)"
 }
 
+# Every distros/*.json parses and names itself; one marked supported has everything the
+# scripts and templates read, and its key file holds the fingerprint it names.
+check_distro_files() {
+  local f id fpr home
+  for f in "$ROOT"/distros/*.json; do
+    id=$(basename "$f" .json)
+    jq -e --arg id "$id" '.id == $id and (.label | type == "string") and (.family | IN("el", "ubuntu"))
+      and (.method | IN("cloud", "iso")) and (.supported | type == "boolean")' "$f" >/dev/null \
+      || die "distros/$id.json: needs id ($id), label, family (el or ubuntu), method (cloud or iso) and supported"
+    jq -e '.supported | not' "$f" >/dev/null && continue
+    jq -e '([.stream, .image_name, .base.dir_url, .base.file_regex, .base.minor_regex, .base.checksum_file,
+            .base.signature_file, .base.key, .base.fingerprint, .repo.glob, .repo.baseurl, .scap.tailoring,
+            .scap.profiles["1"], .scap.profiles["2"], .scap.datastreams[0]] | all(type == "string" and length > 0))
+          and (.base.checksum_format | IN("bsd", "gnu"))' "$f" >/dev/null \
+      || die "distros/$id.json is marked supported but is missing a field (see docs/DESIGN.md, \"Distros\")"
+    home=$WORK/gnupg-lint-$id; mkdir -m 700 "$home"
+    gpg --homedir "$home" --batch -q --import "$ROOT/$(jq -r .base.key "$f")" 2>/dev/null
+    fpr=$(gpg --homedir "$home" --batch --with-colons --fingerprint 2>/dev/null | awk -F: '$1 == "fpr" {print $10; exit}')
+    [[ $fpr == "$(jq -r .base.fingerprint "$f")" ]] || die "distros/$id.json: $(jq -r .base.key "$f") has fingerprint ${fpr:-none}, not the one named"
+  done
+  log "distro definitions OK"
+}
+
 # Static checks with placeholder values. Plugin download still needs github.com.
 run_lint() {
   step "lint: preparing placeholder values"
@@ -416,12 +460,14 @@ run_lint() {
                 -var "ssh_public_key=$(cat "$k.pub")")
   export NUTANIX_ENDPOINT=${NUTANIX_ENDPOINT:-pc.example.invalid}
   export NUTANIX_USERNAME=${NUTANIX_USERNAME:-lint} NUTANIX_PASSWORD=${NUTANIX_PASSWORD:-lint}
+  step "lint: distro definitions (distros/*.json)"
+  check_distro_files
   run_packer "lint: packer fmt" fmt -check -recursive -diff "$ROOT/packer"
   run_packer "lint: packer init" init "$ROOT/packer/build" >/dev/null
   run_packer "lint: validate build template (CIS level 1)" validate "${common[@]}" -var base_image_url=https://example.invalid/base.qcow2 \
-    -var "base_image_sha256=$sha" -var rocky_minor=10.0 "$ROOT/packer/build"
+    -var "base_image_sha256=$sha" -var os_minor=10.0 "$ROOT/packer/build"
   run_packer "lint: validate build template (CIS level 2)" validate "${common[@]}" -var cis_level=2 -var base_image_url=https://example.invalid/base.qcow2 \
-    -var "base_image_sha256=$sha" -var rocky_minor=10.0 "$ROOT/packer/build"
+    -var "base_image_sha256=$sha" -var os_minor=10.0 "$ROOT/packer/build"
   run_packer "lint: validate verify template" validate "${common[@]}" -var image_name=lint "$ROOT/packer/verify"
   cmp -s "$ROOT/packer/build/connection.pkr.hcl" "$ROOT/packer/verify/connection.pkr.hcl" \
     || die "packer/build/connection.pkr.hcl and packer/verify/connection.pkr.hcl differ"
@@ -456,7 +502,7 @@ fi
 mkdir -p "$OUT"
 if [[ $check_only == true ]]; then ensure_ready "$(default_stream)" force; exit 0; fi
 [[ $lint == true ]] || start_run
-[[ $lint == true || -n $verify_only ]] || check_hooks
+[[ $lint == true || -n $verify_only ]] || { check_distro; check_hooks; }
 [[ $lint == true ]] || ensure_ready "$(default_stream)"
 ensure_packer
 check_plugin_constraint

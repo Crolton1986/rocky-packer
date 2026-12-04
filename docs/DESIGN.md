@@ -54,6 +54,38 @@ variant removes the partitioning argument: the root filesystem is already an LV,
 build grows the PV and carves out the CIS mount points as separate LVs. What we cannot
 change from inside the image is the boot partition layout, which CIS does not care about.
 
+## Distros
+
+Everything distro-specific sits in one JSON file per distro, `distros/<id>.json`, read by
+`build.sh`, `build.ps1` (base image lookup, signature check, default stream) and by the
+Packer template (`jsondecode`), which hands the values to the provisioning scripts as
+environment variables. Adding a distro that fits an existing build path is a new file plus
+its key and tailoring, not code.
+
+| Field | Used for |
+|---|---|
+| `id`, `label` | The file name without `.json`; the name people see |
+| `family` | `el` (dnf) or `ubuntu` (apt) |
+| `method` | `cloud` (start from a cloud image) or `iso` (install from the ISO) |
+| `supported` | `false` until the distro has a build path; the wrappers stop on it at once |
+| `stream`, `image_name` | Defaults for `image_stream` and `image_name` |
+| `base.dir_url`, `base.dir_url_env` | The image directory, and the environment variable that overrides it |
+| `base.file_regex`, `base.minor_regex` | Which file is the image (newest wins); the release in its name, checked after the update |
+| `base.checksum_file`, `base.signature_file` | Their names, `{file}` being the image file name |
+| `base.checksum_format` | `bsd` (`SHA256 (file) = …`) or `gnu` (`sha256sum` output) |
+| `base.key`, `base.fingerprint` | The signing key in `keys/` and the primary key fingerprint a signature must come from |
+| `repo.glob`, `repo.baseurl` | The repo files `repo_mirror_url` rewrites, and the part of `baseurl` it replaces |
+| `scap.datastreams`, `scap.profiles`, `scap.tailoring` | SSG data stream names (first found wins), the profile per CIS level, the tailoring file |
+
+`build.sh --lint` checks that every file has the fields its `supported` flag needs and that
+each key file holds the fingerprint named.
+
+Rocky 10 starts from its GenericCloud-LVM image (next section). Rocky 9, AlmaLinux and Ubuntu
+publish cloud images without LVM, so the CIS filesystems can't be carved out of the root VG
+the way `20-lvm-layout.sh` does. For those the plan is the ISO route below, with the layout
+made by the installer (kickstart for EL, autoinstall for Ubuntu); their files say
+`"supported": false` until that exists.
+
 ## Hardening: OpenSCAP SCAP Security Guide
 
 Rocky ships `scap-security-guide` in AppStream with a Rocky data stream

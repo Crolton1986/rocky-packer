@@ -416,6 +416,25 @@ Each Prism Central builds into its own folder, `output/<name>/`, with its run hi
 `output/<name>/runs/`. One build runs at a time. Everything the UI does is listed on
 **History** (`ui/data/audit.jsonl`).
 
+## Distros
+
+`distro` in the var file (or the image setup in the UI) picks what to build. Each distro is
+one file in [distros/](distros): where its base image comes from, which key signs it, its
+repo files (for `repo_mirror_url`), its SCAP data stream, CIS profiles and tailoring, and its
+default `image_stream` and `image_name`.
+
+| `distro` | Distro | Status |
+|---|---|---|
+| `rocky10` (default) | Rocky Linux 10 | Built from the GenericCloud-LVM image |
+| `rocky9` | Rocky Linux 9 | Not built yet: needs an install from the ISO |
+| `alma9`, `alma10` | AlmaLinux 9, 10 | Not built yet: needs an install from the ISO |
+| `ubuntu2404` | Ubuntu 24.04 LTS | Not built yet: needs an install from the ISO |
+
+Only Rocky 10 publishes a cloud image with LVM, which the separate CIS filesystems are carved
+from. The others ship cloud images without LVM, so they will install from the ISO with the
+filesystems made at install time ([DESIGN](docs/DESIGN.md#distros)). Until then the wrappers
+stop at once on them, before anything is created in Prism.
+
 ## Variables
 
 Credentials come from the environment only: `NUTANIX_API_KEY` (service account) or
@@ -430,6 +449,7 @@ username `X-ntnx-api-key` and the key as the password, which is how the Nutanix 
 | `nutanix_endpoint` | required | Prism Central FQDN or IP (or env `NUTANIX_ENDPOINT`) |
 | `cluster_name` | required | AHV cluster for the temporary build and verify VMs |
 | `subnet_name` | required | Subnet for those VMs (DHCP or IPAM, reachable over SSH) |
+| `distro` | `rocky10` | Which distro to build, see [Distros](#distros) |
 | `cis_level` | `1` | CIS Server level, `1` or `2` |
 | `ntp_servers` | `[]` | chrony servers; empty keeps the Rocky pool |
 | `repo_mirror_url` | `""` | Mirror equivalent to `https://dl.rockylinux.org/pub/rocky` |
@@ -437,16 +457,18 @@ username `X-ntnx-api-key` and the key as the password, which is how the Nutanix 
 | `lv_layout` | see `packer/build/variables.pkr.hcl` | Separate filesystems: mount, size, options |
 | `cpu`, `memory_mb` | `2`, `4096` | Build VM size (not baked into the image) |
 | `boot_type` | `uefi` | `legacy`, `uefi` or `secure_boot` |
-| `image_name` | `rocky-{minor}-cis-l{level}-{date}-{time}` | Image name; placeholders `{minor}`, `{level}`, `{date}`, `{time}` (UTC). A fixed name (no `{date}`/`{time}`) needs `force_deregister = true` to replace last month's image |
+| `image_name` | the distro's, for Rocky 10 `rocky-{minor}-cis-l{level}-{date}-{time}` | Image name; placeholders `{minor}`, `{level}`, `{date}`, `{time}` (UTC). A fixed name (no `{date}`/`{time}`) needs `force_deregister = true` to replace last month's image |
 | `force_deregister` | `false` | Replace an image with the same name instead of failing |
-| `image_stream` | `rocky10-cis-l{level}` | Stream for the [image channel](#image-channels) tags; `{level}` becomes the CIS level |
+| `image_stream` | the distro's, for Rocky 10 `rocky10-cis-l{level}` | Stream for the [image channel](#image-channels) tags; `{level}` becomes the CIS level |
 | `enable_hooks` | `false` | Run `hooks/*.sh` before hardening, see [hooks/README.md](hooks/README.md) |
 | `nutanix_port` | `9440` | Prism Central port |
 | `nutanix_insecure` | `false` | Skip TLS verification of Prism Central |
 
-The wrappers set `base_image_url`, `base_image_sha256`, `rocky_minor`, `image_date`,
+The wrappers set `base_image_url`, `base_image_sha256`, `os_minor` (the base image's release,
+for example `10.3`; called `rocky_minor` before distros were added), `image_date`,
 `ssh_private_key_file`, `ssh_public_key` and `output_dir`. To build from a mirror of the
-Rocky image directory, set `ROCKY_IMAGE_DIR_URL`. Prism Central downloads the base image
+Rocky 10 image directory, set `ROCKY_IMAGE_DIR_URL` (each distro file names its variable in
+`base.dir_url_env`). Prism Central downloads the base image
 itself, so that URL must be reachable from Prism Central.
 
 ## Deploying from Prism Central
@@ -518,7 +540,8 @@ scripts/verify/checks.sh  checks run on each clone
 scap/                     OpenSCAP tailoring, one file per CIS level
 cloud-init/               build-time and example user-data
 hooks/                    optional vendor hooks (off by default)
-keys/                     Rocky 10 and HashiCorp public signing keys
+distros/                  one definition per distro: base image, signing key, repos, SCAP content
+keys/                     distro and HashiCorp public signing keys
 ui/                       local web UI (Pode): Prism Centrals, image setups, builds, rollback
 tools/                    image channel tags (image-channel.sh, ImageChannel.ps1/.psm1)
 tests/                    image channel tests against a mock Prism Central

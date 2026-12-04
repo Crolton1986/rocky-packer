@@ -1,11 +1,12 @@
 <#
 .SYNOPSIS
-  Build, publish and verify the Rocky Linux 10 CIS image on Nutanix AHV (Windows wrapper).
+  Build, publish and verify a CIS image on Nutanix AHV (Windows wrapper). Rocky Linux 10
+  by default; the var file's distro picks another definition in distros/.
 
 .DESCRIPTION
   Same steps as build.sh: get the latest Packer (signature checked), resolve the newest
-  Rocky 10 GenericCloud-LVM image and verify its signed CHECKSUM, build, then boot two
-  clones and check them.
+  base image of the distro and verify its signed checksum, build, then boot two clones and
+  check them.
 
   Needs PowerShell 7.3+, Git for Windows (its bundled gpg.exe checks signatures) and
   ssh-keygen.exe (Windows OpenSSH client).
@@ -50,8 +51,6 @@ Set-StrictMode -Version Latest
 $Root = $PSScriptRoot
 $Out = if ($env:OUTPUT_DIR) { $env:OUTPUT_DIR } else { Join-Path $Root 'output' }
 $Tools = Join-Path $Root '.tools'
-$ImageDirUrl = if ($env:ROCKY_IMAGE_DIR_URL) { $env:ROCKY_IMAGE_DIR_URL } else { 'https://dl.rockylinux.org/pub/rocky/10/images/x86_64' }
-$RockyFpr = 'FC226859C0860BF0DDB95B085B106C736FEDFC85'
 $HashicorpFpr = 'C874011F0AB405110D02105534365D9472D7468F'
 
 $script:Step = 'starting up'
@@ -216,21 +215,29 @@ function Get-Packer {
   return $exe
 }
 
+# A distro that has a definition but no build path yet stops here, before anything starts.
+function Assert-Distro {
+  if (-not $Def.supported) { Die "$($Def.label) (distro = ""$Distro"") is not built yet; see README, ""Distros"". Pick another distro in the image setup." }
+}
+
+# Newest base image of the distro, its checksum signed by the distro's key (distros/<distro>.json).
 function Resolve-Base {
-  Set-Step "finding the newest Rocky image at $ImageDirUrl"
-  $listing = (Invoke-WebRequest "$ImageDirUrl/").Content
-  $name = [regex]::Matches($listing, 'Rocky-10-GenericCloud-LVM-10\.\d+-\d{8}\.\d+\.x86_64\.qcow2(?=")') |
-    ForEach-Object Value | Sort-Object -Unique |
-    Sort-Object { [int]([regex]::Match($_, '-10\.(\d+)-').Groups[1].Value) }, { [regex]::Match($_, '-(\d{8}\.\d+)\.').Groups[1].Value } |
-    Select-Object -Last 1
-  if (-not $name) { Die "no GenericCloud-LVM image found at $ImageDirUrl" }
-  Set-Step "downloading and verifying the signed CHECKSUM for $name"
+  $b = $Def.base
+  $dir = if ($b.dir_url_env -and [Environment]::GetEnvironmentVariable($b.dir_url_env)) { [Environment]::GetEnvironmentVariable($b.dir_url_env) } else { $b.dir_url }
+  Set-Step "finding the newest $($Def.label) base image at $dir"
+  $listing = (Invoke-WebRequest "$dir/").Content
+  $minorOf = { param($n) [regex]::Match($n, $b.minor_regex).Value }
+  $name = [regex]::Matches($listing, "$($b.file_regex)(?="")") | ForEach-Object Value | Sort-Object -Unique |
+    Sort-Object { [version](& $minorOf $_) }, { $_ } | Select-Object -Last 1
+  if (-not $name) { Die "no image matching $($b.file_regex) at $dir" }
+  $sumName = $b.checksum_file.Replace('{file}', $name); $sigName = $b.signature_file.Replace('{file}', $name)
+  Set-Step "downloading and verifying the signed checksum for $name"
   $sumFile = Join-Path $Work 'CHECKSUM'; $ascFile = Join-Path $Work 'CHECKSUM.asc'
-  $key = Join-Path $Root 'keys/RPM-GPG-KEY-Rocky-10'
+  $key = Join-Path $Root $b.key
   $ok = $false
   foreach ($attempt in 1, 2) {
-    Invoke-WebRequest "$ImageDirUrl/$name.CHECKSUM" -OutFile $sumFile
-    Invoke-WebRequest "$ImageDirUrl/$name.CHECKSUM.asc" -OutFile $ascFile
+    Invoke-WebRequest "$dir/$sumName" -OutFile $sumFile
+    Invoke-WebRequest "$dir/$sigName" -OutFile $ascFile
     $problems = @()
     foreach ($f in $sumFile, $ascFile) {
       $len = (Get-Item $f).Length
@@ -239,7 +246,7 @@ function Resolve-Base {
     }
     if (-not (Test-Path $key) -or (Get-Item $key).Length -eq 0) { $problems += "key file missing or empty: $key" }
     if ($problems) { $script:GpgDetail = $problems }
-    elseif (Test-GpgSignature $key $RockyFpr $ascFile $sumFile) { $ok = $true; break }
+    elseif (Test-GpgSignature $key $b.fingerprint $ascFile $sumFile) { $ok = $true; break }
     if ($attempt -eq 1) { Write-Host "    signature check failed, downloading again" -ForegroundColor Yellow }
   }
   if (-not $ok) {
@@ -249,14 +256,21 @@ function Resolve-Base {
     Copy-Item $sumFile, $ascFile -Destination $dbg -Force
     Set-Content (Join-Path $dbg 'gpg.txt') $script:GpgDetail
     $script:GpgDetail | ForEach-Object { Write-Host "    $_" -ForegroundColor Red }
-    Die "CHECKSUM signature for $name did not verify against the Rocky 10 key. Source: $ImageDirUrl/$name.CHECKSUM(.asc). Files and gpg output saved in $dbg"
+    Die "$sumName did not verify against the $($Def.label) key ($($b.key)). Source: $dir/$sumName and $sigName. Files and gpg output saved in $dbg"
   }
-  $line = Get-Content $sumFile | Where-Object { $_ -match "^SHA256 \($([regex]::Escape($name))\) = ([0-9a-f]{64})$" } | Select-Object -First 1
-  if (-not $line) { Die "no SHA256 for $name in CHECKSUM" }
-  $sha = ($line -split ' = ')[1]
-  $minor = [regex]::Match($name, '-(10\.\d+)-').Groups[1].Value
+  $n = [regex]::Escape($name)
+  $re = switch ($b.checksum_format) {
+    'bsd' { "^SHA256 \($n\) = ([0-9a-f]{64})$" }
+    'gnu' { "^([0-9a-f]{64}) [ *]$n$" }
+    default { Die "distros/$Distro.json: checksum_format must be bsd or gnu" }
+  }
+  $m = Get-Content $sumFile | ForEach-Object { [regex]::Match($_, $re) } | Where-Object Success | Select-Object -First 1
+  if (-not $m) { Die "no SHA256 for $name in $sumName" }
+  $sha = $m.Groups[1].Value
+  $minor = & $minorOf $name
+  if (-not $minor) { Die "no release matching $($b.minor_regex) in $name" }
   Log "base $name (sha256 $sha, signature OK)"
-  return @{ Name = $name; Url = "$ImageDirUrl/$name"; Sha = $sha; Minor = $minor }
+  return @{ Name = $name; Url = "$dir/$name"; Sha = $sha; Minor = $minor }
 }
 
 function New-BuildKey {
@@ -285,13 +299,13 @@ function Write-PluginVersion {
 }
 
 # Stream for -VerifyOnly, where there is no fresh manifest: -Stream, else image_stream from the
-# var file, else the template default. Keep the default in step with variables.pkr.hcl.
+# var file, else the distro's default (distros/<distro>.json), as packer/build does.
 function Get-DefaultStream {
   if ($Stream) { return $Stream }
   $level = $env:CIS_LEVEL
   if (-not $level) { $level = Get-IcVarValue $VarFile 'cis_level' }
   $s = Get-IcVarValue $VarFile 'image_stream'
-  if (-not $s) { $s = 'rocky10-cis-l{level}' }
+  if (-not $s) { $s = $Def.stream }
   $s.Replace('{level}', $(if ($level) { $level } else { '1' }))
 }
 
@@ -330,6 +344,16 @@ function Assert-Ready([string]$ForStream, [switch]$Force) {
 # sees both variables set. Restored in finally.
 $SavedUser = $env:NUTANIX_USERNAME; $SavedPass = $env:NUTANIX_PASSWORD
 Import-Module (Join-Path $Root 'tools/ImageChannel.psm1') -Force
+# The distro to build (README, "Distros"): distros/<distro>.json says where its base image comes
+# from, which key signs it, its repo files and its SCAP content.
+$Distro = Get-IcVarValue $VarFile 'distro'
+if (-not $Distro) { $Distro = 'rocky10' }
+$defFile = Join-Path $Root "distros/$Distro.json"
+if ($Distro -cnotmatch '^[a-z][a-z0-9]*$' -or -not (Test-Path -LiteralPath $defFile)) {
+  $have = (Get-ChildItem (Join-Path $Root 'distros') -Filter '*.json' | ForEach-Object BaseName) -join ' '
+  throw "ERROR: distro = ""$Distro"" in the var file, but there is no distros/$Distro.json (have: $have)"
+}
+$Def = Get-Content -LiteralPath $defFile -Raw | ConvertFrom-Json -AsHashtable
 $script:ReadyHash = $null
 $script:BuiltImage = $null; $script:Verifying = $false; $script:Promoted = ''; $imageStream = ''
 $script:VerifyState = 'not run'; $script:Deleted = ''; $script:RunDir = $null; $imageName = ''
@@ -365,7 +389,7 @@ try {
     $null = Start-Transcript -LiteralPath (Join-Path $script:RunDir 'build.log') -Append -UseMinimalHeader
     Log "run $RunId, history in $script:RunDir"
   }
-  if (-not $Lint -and -not $VerifyOnly) { Assert-Hooks }
+  if (-not $Lint -and -not $VerifyOnly) { Assert-Distro; Assert-Hooks }
   if (-not $Lint) { New-Item -ItemType Directory -Force $Out | Out-Null; Assert-Ready (Get-DefaultStream) }
   $Gpg = Find-Gpg
   Log "gpg: $Gpg"
@@ -381,7 +405,15 @@ try {
       if (-not [Environment]::GetEnvironmentVariable($n)) { [Environment]::SetEnvironmentVariable($n, 'lint.example.invalid') }
     }
     $common = $keyArgs + @('-var', 'cluster_name=lint', '-var', 'subnet_name=lint')
-    $baseVars = @('-var', 'base_image_url=https://example.invalid/base.qcow2', '-var', "base_image_sha256=$('0' * 64)", '-var', 'rocky_minor=10.0')
+    $baseVars = @('-var', 'base_image_url=https://example.invalid/base.qcow2', '-var', "base_image_sha256=$('0' * 64)", '-var', 'os_minor=10.0')
+    Set-Step 'lint: distro definitions (distros/*.json)'
+    foreach ($f in Get-ChildItem (Join-Path $Root 'distros') -Filter '*.json') {
+      $d = Get-Content $f -Raw | ConvertFrom-Json -AsHashtable
+      if ($d.id -cne $f.BaseName -or -not $d.label -or $d.family -notin 'el', 'ubuntu' -or $d.method -notin 'cloud', 'iso' -or $d.supported -isnot [bool]) {
+        Die "distros/$($f.Name): needs id ($($f.BaseName)), label, family (el or ubuntu), method (cloud or iso) and supported"
+      }
+      # Field completeness and key fingerprints are checked by build.sh --lint (CI).
+    }
     Invoke-Native $Packer @('fmt', '-check', '-recursive', '-diff', (Join-Path $Root 'packer')) 'lint: packer fmt'
     Invoke-Native $Packer @('init', (Join-Path $Root 'packer/build')) 'lint: packer init'
     Invoke-Native $Packer (@('validate') + $common + $baseVars + @((Join-Path $Root 'packer/build'))) 'lint: validate build template (CIS level 1)'
@@ -406,7 +438,7 @@ try {
     Remove-Item (Join-Path $Out 'build') -Recurse -Force -ErrorAction SilentlyContinue
     Invoke-Native $Packer (@('build', '-timestamp-ui') + (Get-VarFileArgs) + $keyArgs + @(
         '-var', "output_dir=$Out", '-var', "base_image_url=$($base.Url)", '-var', "base_image_sha256=$($base.Sha)",
-        '-var', "rocky_minor=$($base.Minor)", '-var', "image_date=$date", '-var', "image_time=$time", (Join-Path $Root 'packer/build'))) 'building the image (create builder VM, provision, CIS hardening, publish to Prism image service)'
+        '-var', "distro=$Distro", '-var', "os_minor=$($base.Minor)", '-var', "image_date=$date", '-var', "image_time=$time", (Join-Path $Root 'packer/build'))) 'building the image (create builder VM, provision, CIS hardening, publish to Prism image service)'
     Set-Step 'reading packer-manifest.json'
     $manifest = Get-Content (Join-Path $Out 'packer-manifest.json') -Raw | ConvertFrom-Json
     $imageName = $manifest.builds[-1].custom_data.image_name

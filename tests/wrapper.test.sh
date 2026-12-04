@@ -29,21 +29,29 @@ sed 's/cluster-01/cluster-99/' "$WORK/site.pkrvars.hcl" > "$WORK/badcluster.pkrv
 grep -v cluster_name "$WORK/site.pkrvars.hcl" > "$WORK/env.pkrvars.hcl"
 printf 'cluster_name = "cluster-01"\ncis_level = 1\nimage_stream = "rocky10-cis-l{level}"\n' > "$WORK/setup.pkrvars.hcl"
 printf 'enable_hooks = true\n' > "$WORK/hooks.pkrvars.hcl"
+printf 'distro = "ubuntu2404"\n' > "$WORK/notyet.pkrvars.hcl"
+printf 'distro = "plan9"\n' > "$WORK/nodistro.pkrvars.hcl"
 last() { cat "$FAKE_LAST"; }
 said() { cat "$WORK/out" "$WORK/err" | grep -c -- "$1" || true; }
 marks() { find "$OUTPUT_DIR/.ready" -name '*.json' 2>/dev/null | wc -l | tr -d ' '; }
 
 run_suite() {
   local kind=$1; shift
-  local -a w=("$@") vf nopromote keepfailed rollback runid check badvf twovf hooksvf
+  local -a w=("$@") vf nopromote keepfailed rollback runid check badvf twovf hooksvf notyetvf nodistrovf skipverify
   if [[ $kind == bash ]]; then
+    skipverify=(--skip-verify)
     vf=(-var-file "$WORK/site.pkrvars.hcl"); nopromote=(--no-promote); keepfailed=(--keep-failed); rollback=(--rollback); runid=(--run-id)
     check=(--check); badvf=(-var-file "$WORK/badcluster.pkrvars.hcl"); twovf=(-var-file "$WORK/env.pkrvars.hcl" -var-file "$WORK/setup.pkrvars.hcl")
     hooksvf=(-var-file "$WORK/site.pkrvars.hcl" -var-file "$WORK/hooks.pkrvars.hcl")
+    notyetvf=(-var-file "$WORK/site.pkrvars.hcl" -var-file "$WORK/notyet.pkrvars.hcl")
+    nodistrovf=(-var-file "$WORK/site.pkrvars.hcl" -var-file "$WORK/nodistro.pkrvars.hcl")
   else
+    skipverify=(-SkipVerify)
     vf=(-VarFile "$WORK/site.pkrvars.hcl"); nopromote=(-NoPromote); keepfailed=(-KeepFailed); rollback=(-Rollback); runid=(-RunId)
     check=(-Check); badvf=(-VarFile "$WORK/badcluster.pkrvars.hcl"); twovf=(-VarFile "$WORK/env.pkrvars.hcl,$WORK/setup.pkrvars.hcl")
     hooksvf=(-VarFile "$WORK/site.pkrvars.hcl,$WORK/hooks.pkrvars.hcl")
+    notyetvf=(-VarFile "$WORK/site.pkrvars.hcl,$WORK/notyet.pkrvars.hcl")
+    nodistrovf=(-VarFile "$WORK/site.pkrvars.hcl,$WORK/nodistro.pkrvars.hcl")
   fi
   rm -rf "$OUTPUT_DIR"
   rec() { sed -n "s/^$2=//p" "$OUTPUT_DIR/runs/$1/run.txt" 2>/dev/null | paste -sd' ' -; }
@@ -109,6 +117,12 @@ run_suite() {
   before=$(last)
   t "enable_hooks with no hooks/*.sh stops at once" 1 "${w[@]}" "${hooksvf[@]}"
   is "says so, before the check and packer" "1 0 $before" "$(said 'hooks/ has no \*.sh files') $(said 'Prism Central ready') $(last)"
+  t "a distro without a build path yet stops at once" 1 "${w[@]}" "${notyetvf[@]}"
+  is "names it, no packer" "1 $before" "$(said 'Ubuntu 24.04 LTS (distro = "ubuntu2404") is not built yet') $(last)"
+  t "an unknown distro stops at once" 1 "${w[@]}" "${nodistrovf[@]}"
+  is "lists the ones there are" 1 "$(said 'no distros/plan9.json (have: alma10 alma9 rocky10 rocky9 ubuntu2404)')"
+  t "build without verify" 0 "${w[@]}" "${vf[@]}" "${skipverify[@]}"
+  is "build passed the distro and its release to Packer" "1 1" "$(grep -c 'distro=rocky10' "$WORK/packer-args" || true) $(grep -cE 'os_minor=10\.[0-9]+' "$WORK/packer-args" || true)"
   stop_mock
 }
 

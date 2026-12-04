@@ -14,7 +14,7 @@ $script:SetupKeys = 'image_stream', 'cis_level', 'image_name', 'force_deregister
 # Keys a setup must not carry: site data, credentials, and what the build scripts set.
 $script:ForbiddenKeys = 'nutanix_endpoint', 'nutanix_port', 'nutanix_insecure', 'nutanix_username', 'nutanix_password',
   'cluster_name', 'subnet_name', 'repo_mirror_url', 'ntp_servers', 'ssh_private_key_file', 'ssh_public_key', 'output_dir',
-  'base_image_url', 'base_image_sha256', 'rocky_minor', 'image_date', 'image_time'
+  'base_image_url', 'base_image_sha256', 'os_minor', 'rocky_minor', 'image_date', 'image_time'
 
 function Initialize-UiSetups([Parameter(Mandatory)][string]$DataDir) { $script:DataDir = $DataDir }
 function Get-UiSetupDir {

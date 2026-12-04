@@ -13,7 +13,7 @@ dnf -y -q remove 'cockpit*' >/dev/null 2>&1 || true
 # The image name carries the minor; fail if the upgrade crossed into a newer one.
 # shellcheck source=/dev/null
 . /etc/os-release
-[[ $VERSION_ID == "${ROCKY_MINOR:?}" ]] || \
-  die "base image is ${ROCKY_MINOR} but dnf upgraded to ${VERSION_ID}; a newer base image is out, rebuild"
+[[ $VERSION_ID == "${OS_MINOR:?}" ]] || \
+  die "base image is ${OS_MINOR} but dnf upgraded to ${VERSION_ID}; a newer base image is out, rebuild"
 
 mark_done

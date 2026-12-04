@@ -1,0 +1,7 @@
+{
+  "id": "rocky9",
+  "label": "Rocky Linux 9",
+  "family": "el",
+  "method": "iso",
+  "supported": false
+}
