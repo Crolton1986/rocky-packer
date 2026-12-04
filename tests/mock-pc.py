@@ -10,6 +10,7 @@ so tests can read it. Faults are set with POST /mock/faults (JSON), cleared with
     down_after_puts n: after n successful PUTs every API call answers 503
     etag_race_once image name: the first PUT on it gets 412 (someone else changed it)
 
+POST /mock/images {"name": ...} adds an untagged image, as a Packer build would.
 Plain HTTP on 127.0.0.1 only. Not a model of Prism beyond what the tests need.
 """
 import json
@@ -108,6 +109,13 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, FAULTS)
         if path == "/mock/state":
             return self.reply(200, STATE)
+        if path == "/mock/images" and method == "POST":
+            # What Packer's publish step would do: a new, untagged image.
+            img = {"extId": str(uuid.uuid4()), "name": self.body()["name"], "createTime": stamp(),
+                   "categoryExtIds": []}
+            STATE["images"].append(img)
+            save()
+            return self.reply(201, img)
         if not self.authorized():
             return None
         if self.down():

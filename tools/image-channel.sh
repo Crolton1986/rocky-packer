@@ -267,6 +267,9 @@ cmd_promote() {
     .[] | select(.extId != $id and (.cats | index($s)) and ((.cats | index($r)) | not) and .createTime > $t) | .name' "$WORK/images.json")
   [[ -z $newer ]] || die "a newer verified image exists for $stream: $(paste -sd, <<<"$newer"). Promote that one, or roll it back first"
   others=$(holders "$CAT_LATEST" | awk -F'\t' -v id="$id" '$2 != id {print $2 "\t" $1}')
+  # What step 1 adds, so a failed step 2 can take exactly that back off.
+  local undo="$CAT_LATEST"
+  has_cat "$id" "$CAT_STREAM" || undo+=" $CAT_STREAM"
   if [[ -z $others ]] && has_cat "$id" "$CAT_LATEST" && has_cat "$id" "$CAT_STREAM" && ! has_cat "$id" "$CAT_REVOKED"; then
     log "$name is already $stream-latest on $BASE, nothing to do"; return 0
   fi
@@ -280,7 +283,7 @@ cmd_promote() {
   done <<<"$others"
   if [[ -n $failed ]]; then
     log "could not remove $stream-latest from:$failed; undoing the tag on $name"
-    set_cats "$id" "" "$CAT_LATEST" \
+    set_cats "$id" "" "$undo" \
       || die "two images carry $stream-latest ($name and$failed). Re-run: $0 promote $stream $name"
     die "promotion of $name failed; $failed is still $stream-latest"
   fi

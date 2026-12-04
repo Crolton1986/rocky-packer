@@ -270,6 +270,8 @@ function Invoke-IcPromote {
   if (-not $others -and (Test-IcHas $n $ids.Latest) -and (Test-IcHas $n $ids.Stream) -and -not (Test-IcHas $n $ids.Revoked)) {
     Write-IcLog $Conn "$Name is already $Stream-latest on $($Conn.Base), nothing to do"; return
   }
+  # What step 1 adds, so a failed step 2 can take exactly that back off.
+  $undo = @($ids.Latest) + @(if (-not (Test-IcHas $n $ids.Stream)) { $ids.Stream })
   # 1. Tag the new image first. If this fails nothing has changed.
   if (-not (Set-IcImageCategories $Conn $n.ExtId -Add $ids.Stream, $ids.Latest -Remove $ids.Revoked)) {
     $still = if ($others) { ", $(($others.Name) -join ',') is still latest" } else { '' }
@@ -279,7 +281,7 @@ function Invoke-IcPromote {
   $failed = @($others | Where-Object { -not (Set-IcImageCategories $Conn $_.ExtId -Remove $ids.Latest) } | ForEach-Object { $_.Name })
   if ($failed) {
     Write-IcLog $Conn "could not remove $Stream-latest from: $($failed -join ','); undoing the tag on $Name"
-    if (-not (Set-IcImageCategories $Conn $n.ExtId -Remove $ids.Latest)) {
+    if (-not (Set-IcImageCategories $Conn $n.ExtId -Remove $undo)) {
       Stop-Ic "two images carry $Stream-latest ($Name and $($failed -join ',')). Re-run the promotion of $Name"
     }
     Stop-Ic "promotion of $Name failed; $($failed -join ',') is still $Stream-latest"
