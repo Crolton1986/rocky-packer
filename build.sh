@@ -319,7 +319,12 @@ run_lint() {
   cmp -s "$ROOT/packer/build/connection.pkr.hcl" "$ROOT/packer/verify/connection.pkr.hcl" \
     || die "packer/build/connection.pkr.hcl and packer/verify/connection.pkr.hcl differ"
   if command -v shellcheck >/dev/null; then
-    (cd "$ROOT" && shellcheck -x build.sh scripts/*/*.sh tools/*.sh tests/*.sh) && log "shellcheck OK"
+    # Warnings and errors fail lint. Before, `( ... ) && log` hid the exit code from set -e, so
+    # findings were printed and lint passed anyway.
+    step "lint: shellcheck"
+    (cd "$ROOT" && shellcheck -x --severity=warning build.sh scripts/*/*.sh tools/*.sh tests/*.sh) \
+      || die "shellcheck found problems (above)"
+    log "shellcheck OK"
   else
     log "shellcheck not installed, skipped"
   fi
