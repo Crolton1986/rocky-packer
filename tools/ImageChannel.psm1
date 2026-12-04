@@ -68,6 +68,9 @@ function New-IcConnection {
     PrismApi = if ($env:NTNX_PRISM_API) { $env:NTNX_PRISM_API } else { 'v4.0' }
     VmmApi = if ($env:NTNX_VMM_API) { $env:NTNX_VMM_API } else { 'v4.0' }
     TaskTimeout = if ($env:IMAGE_CHANNEL_TASK_TIMEOUT) { [int]$env:IMAGE_CHANNEL_TASK_TIMEOUT } else { 600 }
+    ClusterApi = if ($env:NTNX_CLUSTER_API) { $env:NTNX_CLUSTER_API } else { 'v4.0' }
+    NetworkApi = if ($env:NTNX_NETWORK_API) { $env:NTNX_NETWORK_API } else { 'v4.0' }
+    Tries = 4; TimeoutSec = 120
   }
 }
 
@@ -79,10 +82,10 @@ function Invoke-IcApi($Conn, [string]$Method, [string]$Path, [string]$Body, [str
   if ($Method -ne 'GET') { $h['Ntnx-Request-Id'] = [guid]::NewGuid().ToString() }
   if ($IfMatch) { $h['If-Match'] = $IfMatch }
   $p = @{ Uri = $Conn.Base + $Path; Method = $Method; Headers = $h; SkipHttpErrorCheck = $true
-          SkipHeaderValidation = $true; TimeoutSec = 120; SkipCertificateCheck = $Conn.Insecure }
+          SkipHeaderValidation = $true; TimeoutSec = $Conn.TimeoutSec; SkipCertificateCheck = $Conn.Insecure }
   if ($Body) { $p.Body = $Body; $p.ContentType = 'application/json' }
   $r = $null
-  for ($try = 1; $try -le 4; $try++) {
+  for ($try = 1; $try -le $Conn.Tries; $try++) {
     $code = 0; $text = ''; $etag = $null
     try {
       $resp = Invoke-WebRequest @p
@@ -94,7 +97,7 @@ function Invoke-IcApi($Conn, [string]$Method, [string]$Path, [string]$Body, [str
     $r = [pscustomobject]@{ Code = $code; Text = $text; ETag = $etag; Json = $null }
     if ($text -and $code -ne 0) { try { $r.Json = $text | ConvertFrom-Json -Depth 64 } catch { $r.Json = $null } }
     if ($code -ne 0 -and $code -ne 429 -and $code -lt 500) { break }
-    if ($try -lt 4) { Start-Sleep -Seconds ($try * 2) }
+    if ($try -lt $Conn.Tries) { Start-Sleep -Seconds ($try * 2) }
   }
   $r
 }
@@ -330,5 +333,103 @@ function Remove-IcImage {
   Write-IcLog $Conn "deleted $Name from $($Conn.Base)"
 }
 
+# Why a request got no HTTP answer, from the exception text (it differs by platform).
+function Get-IcNoAnswer([string]$Text) {
+  if ($Text -match 'No such host|Name or service not known|nodename nor servname|resolve') { return 'cannot resolve the host name (DNS)' }
+  if ($Text -match 'refused') { return 'connection refused (wrong host or port, or Prism Central is down)' }
+  if ($Text -match 'SSL|TLS|certificate') { return "TLS or certificate error: $Text (self-signed? set nutanix_insecure = true)" }
+  if ($Text -match 'timed out|Timeout|canceled') { return 'timed out (firewall, proxy or wrong address)' }
+  "no answer: $Text"
+}
+
+<#
+.SYNOPSIS
+  Is this Prism Central ready to build on? Twin of `image-channel.sh check`. Returns
+  Ready (no fail) and Results (Status ok|warn|fail|skip, Name, Detail). Read-only apart from
+  creating missing categories for each stream given. Connection parameters as New-IcConnection.
+#>
+function Test-IcReady {
+  [CmdletBinding()]
+  param([string]$VarFile, [string[]]$Streams = @(), [string]$ApiKey, [string]$Username, [string]$Password, [string]$ApiBase)
+  $res = [System.Collections.Generic.List[object]]::new()
+  $add = { param($st, $n, $d) $res.Add([pscustomobject]@{ status = $st; name = $n; detail = $d }) }
+  $done = { [pscustomobject]@{ Ready = -not @($res | Where-Object status -eq 'fail'); Results = $res.ToArray() } }
+  foreach ($s in $Streams) { Test-IcStream $s }
+  if ($VarFile -and -not (Test-Path -LiteralPath $VarFile)) { & $add fail settings "cannot read var file $VarFile"; return (& $done) }
+  $cluster = Get-IcVarValue $VarFile 'cluster_name'; $subnet = Get-IcVarValue $VarFile 'subnet_name'
+  $connArgs = @{ VarFile = $VarFile }
+  foreach ($k in 'ApiKey', 'Username', 'Password', 'ApiBase') { if ($PSBoundParameters.ContainsKey($k)) { $connArgs[$k] = $PSBoundParameters[$k] } }
+  $missing = @()
+  if (-not ($ApiBase -or $env:NUTANIX_API_BASE -or (Get-IcVarValue $VarFile 'nutanix_endpoint') -or $env:NUTANIX_ENDPOINT)) { $missing += 'nutanix_endpoint' }
+  if (-not $cluster) { $missing += 'cluster_name' }
+  if (-not $subnet) { $missing += 'subnet_name' }
+  $hasCred = if ($PSBoundParameters.ContainsKey('ApiKey') -or $Username) { $ApiKey -or ($Username -and $Password) }
+             else { $env:NUTANIX_API_KEY -or ($env:NUTANIX_USERNAME -and $env:NUTANIX_PASSWORD) }
+  if (-not $hasCred) { $missing += 'NUTANIX_API_KEY (or NUTANIX_USERNAME/NUTANIX_PASSWORD)' }
+  if ($missing) { & $add fail settings "not set: $($missing -join ', ')"; return (& $done) }
+  & $add ok settings "endpoint, cluster ($cluster), subnet ($subnet) and credentials set"
+  $created = [System.Collections.Generic.List[string]]::new()
+  $conn = New-IcConnection @connArgs -Log { param($m) if ($m -match '^category .* ready$') { $created.Add($m) } }.GetNewClosure()
+  $conn.Tries = 2; $conn.TimeoutSec = 20
+
+  $r = Invoke-IcApi $conn GET "/api/prism/$($conn.PrismApi)/config/categories?`$limit=1"
+  if ($r.Code -eq 0) { & $add fail reach "$($conn.Base): $(Get-IcNoAnswer $r.Text)"; return (& $done) }
+  & $add ok reach "$($conn.Base) answers"
+  if ($r.Code -eq 401) { & $add fail credentials 'Prism rejected the API key or password (HTTP 401)'; return (& $done) }
+
+  $apiOk = $true; $denied = @()
+  foreach ($a in @(@('categories', "/api/prism/$($conn.PrismApi)/config/categories"), @('images', "/api/vmm/$($conn.VmmApi)/content/images"),
+                   @('clusters', "/api/clustermgmt/$($conn.ClusterApi)/config/clusters"), @('subnets', "/api/networking/$($conn.NetworkApi)/config/subnets"))) {
+    $r = Invoke-IcApi $conn GET "$($a[1])?`$limit=1"
+    if (Test-IcOk $r) { continue }
+    $apiOk = $false
+    switch ($r.Code) {
+      403 { $denied += $a[0] }
+      404 { & $add fail api "the v4 $($a[0]) API ($($a[1])) is not on this Prism Central" }
+      default { & $add fail api "$($a[0]): $(Format-IcError $r)" }
+    }
+  }
+  if ($denied) { & $add fail credentials "the account may not view $($denied -join ', ') (HTTP 403); it needs View on categories, images, clusters and subnets" }
+  if (-not $apiOk) { return (& $done) }
+  & $add ok credentials 'the account can view categories, images, clusters and subnets'
+  & $add ok api 'v4 categories, images, clusters and subnets APIs answer'
+
+  $cl = @(Get-IcList $conn "/api/clustermgmt/$($conn.ClusterApi)/config/clusters" | Where-Object { $_.name -ceq $cluster })
+  $cid = $null
+  switch ($cl.Count) {
+    1 { $cid = $cl[0].extId; & $add ok cluster "$cluster found" }
+    0 { & $add fail cluster "no cluster named '$cluster' (cluster_name in the var file)" }
+    default { & $add fail cluster "$($cl.Count) clusters are named '$cluster'" }
+  }
+  $sn = @(Get-IcList $conn "/api/networking/$($conn.NetworkApi)/config/subnets" | Where-Object { $_.name -ceq $subnet })
+  # Same subnet name on several clusters is normal; only the build cluster's counts.
+  # (Kept as is when Prism doesn't say which cluster a subnet is on.)
+  if ($sn.Count -gt 1 -and $cid) {
+    $m = @($sn | Where-Object { $_.PSObject.Properties['clusterReference'] -and $_.clusterReference -eq $cid })
+    if ($m) { $sn = $m }
+  }
+  $on = if ($cid) { " on $cluster" } else { '' }
+  switch ($sn.Count) {
+    1 { & $add ok subnet "$subnet found$on" }
+    0 { & $add fail subnet "no subnet named '$subnet'$on (subnet_name in the var file)" }
+    default { & $add fail subnet "$($sn.Count) subnets are named '$subnet'$on; rename one so the build picks the right network" }
+  }
+
+  $images = @(if ($Streams) { Get-IcImages $conn })
+  foreach ($s in $Streams) {
+    $created.Clear()
+    try { $ids = Get-IcStreamIds $conn $s -Create }
+    catch { & $add fail categories "${s}: $($_.Exception.Message) (the account needs Create Category)"; continue }
+    if ($created.Count) { & $add ok categories "${s}: created $($created.Count) missing categories" } else { & $add ok categories "${s}: categories exist" }
+    $h = @(Get-IcHolders $images $ids.Latest)
+    if ($h.Count -gt 1) { & $add fail stream "${s}: $($h.Count) images carry $s-latest (an interrupted promote or rollback); re-run it" }
+    elseif ($h.Count -eq 0) { & $add ok stream "${s}: no latest image yet" }
+    else { & $add ok stream "${s}: latest is $($h[0].Name)" }
+  }
+  & $add skip download 'not checked: whether Prism Central can download base_image_url'
+  & $add skip 'image update' 'not checked without changing an image: View/Update/Delete Image permission (first promote shows it)'
+  & $done
+}
+
 Export-ModuleMember -Function Test-IcStream, Get-IcVarValue, New-IcConnection, Initialize-IcStream, Get-IcLatest,
-  Get-IcStreamImages, Get-IcStreams, Invoke-IcPromote, Invoke-IcRollback, Remove-IcImage
+  Get-IcStreamImages, Get-IcStreams, Invoke-IcPromote, Invoke-IcRollback, Remove-IcImage, Test-IcReady

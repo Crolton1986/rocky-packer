@@ -7,6 +7,12 @@
 #   tools/image-channel.sh [--var-file FILE] rollback STREAM
 #   tools/image-channel.sh [--var-file FILE] ensure   STREAM
 #   tools/image-channel.sh [--var-file FILE] delete   IMAGE_NAME
+#   tools/image-channel.sh [--var-file FILE] check    [--json] [STREAM...]
+#
+# check: is this Prism Central ready to build on? Reachable, credentials, v4 APIs, the var
+# file's cluster and subnet (exactly one each), and for each STREAM its categories (created
+# if missing) and no stream with two latest images. Read-only apart from creating missing
+# categories. Exit 0 ready (warnings allowed), 1 not ready.
 #
 # Tags (Prism categories):
 #   image-stream  = STREAM           the image passed verify for STREAM
@@ -23,6 +29,9 @@
 set -Eeuo pipefail
 
 PRISM_API=${NTNX_PRISM_API:-v4.0}
+CLUSTER_API=${NTNX_CLUSTER_API:-v4.0}
+NETWORK_API=${NTNX_NETWORK_API:-v4.0}
+API_TRIES=4
 VMM_API=${NTNX_VMM_API:-v4.0}
 TASK_TIMEOUT=${IMAGE_CHANNEL_TASK_TIMEOUT:-600}
 KEY_STREAM=image-stream
@@ -30,7 +39,7 @@ KEY_CHANNEL=image-channel
 
 die() { printf 'image-channel: ERROR: %s\n' "$*" >&2; exit 1; }
 log() { printf 'image-channel: %s\n' "$*" >&2; }
-usage() { sed -n '2,8p' "$0" >&2; exit 64; }
+usage() { sed -n '2,9p' "$0" >&2; exit 64; }
 need() { command -v "$1" >/dev/null || die "$1 is required"; }
 for t in curl jq; do need "$t"; done
 
@@ -96,9 +105,11 @@ api() {
   [[ -z $data ]] || printf '%s' "$data" > "$WORK/req.json"
   for try in 1 2 3 4; do
     : > "$BODY"
-    CODE=$(curl "${args[@]}" "$BASE$path" 2>"$WORK/curl.err") || CODE=000
+    CURL_RC=0
+    CODE=$(curl "${args[@]}" "$BASE$path" 2>"$WORK/curl.err") || { CURL_RC=$?; CODE=000; }
     [[ $CODE == 000 || $CODE == 429 || $CODE == 5?? ]] || break
-    [[ $try == 4 ]] || sleep $((try * 2))
+    [[ $try -ge $API_TRIES ]] && break
+    sleep $((try * 2))
   done
   ETAG=$(sed -nE 's/^[Ee][Tt][Aa][Gg]:[[:space:]]*(.*)\r?$/\1/p' "$hdr" 2>/dev/null | tr -d '\r' | tail -1) || true
 }
@@ -333,11 +344,113 @@ cmd_delete() {
   log "deleted $name from $BASE"
 }
 
+# --- readiness check -----------------------------------------------------------
+# result STATUS NAME DETAIL: one line of the check (STATUS ok | warn | fail | skip).
+result() { jq -nc --arg s "$1" --arg n "$2" --arg d "$3" '{status: $s, name: $n, detail: $d}' >> "$WORK/check.jsonl"; }
+check_report() {
+  local json=$1
+  if [[ $json == true ]]; then jq -s . "$WORK/check.jsonl"
+  else jq -r '"  \(.status | . + (" " * (5 - length)))  \(.name | . + (" " * (12 - length)))  \(.detail)"' "$WORK/check.jsonl"; fi
+  ! jq -e 'select(.status == "fail")' "$WORK/check.jsonl" >/dev/null
+}
+# The reason a request got no HTTP answer, from curl's exit code.
+no_answer() {
+  case $CURL_RC in
+    6) echo "cannot resolve the host name (DNS)" ;;
+    7) echo "connection refused (wrong host or port, or Prism Central is down)" ;;
+    28) echo "timed out (firewall, proxy or wrong address)" ;;
+    35|51|53|54|58|59|60|77|80|83|90|91) echo "TLS or certificate error: $(head -1 "$WORK/curl.err") (self-signed? set nutanix_insecure = true)" ;;
+    *) echo "no answer: $(head -1 "$WORK/curl.err")" ;;
+  esac
+}
+cmd_check() {
+  local json=false s cluster subnet streams=() rows n cid
+  : > "$WORK/check.jsonl"
+  [[ ${1:-} != --json ]] || { json=true; shift; }
+  streams=("$@")
+  for s in "${streams[@]}"; do valid_stream "$s"; done
+  cluster=$(var_value cluster_name); subnet=$(var_value subnet_name)
+  # 1. Settings
+  local missing=()
+  [[ -n ${NUTANIX_API_BASE:-} || -n $(var_value nutanix_endpoint) || -n ${NUTANIX_ENDPOINT:-} ]] || missing+=(nutanix_endpoint)
+  [[ -n $cluster ]] || missing+=(cluster_name)
+  [[ -n $subnet ]] || missing+=(subnet_name)
+  [[ -n ${NUTANIX_API_KEY:-} || ( -n ${NUTANIX_USERNAME:-} && -n ${NUTANIX_PASSWORD:-} ) ]] || missing+=("NUTANIX_API_KEY (or NUTANIX_USERNAME/NUTANIX_PASSWORD)")
+  if [[ -n $var_file && ! -r $var_file ]]; then result fail settings "cannot read var file $var_file"; check_report "$json"; return 1; fi
+  if [[ ${#missing[@]} -gt 0 ]]; then
+    result fail settings "not set: $(IFS=,; echo "${missing[*]}" | sed 's/,/, /g')"; check_report "$json"; return 1
+  fi
+  result ok settings "endpoint, cluster ($cluster), subnet ($subnet) and credentials set"
+  setup_connection
+  # 2-3. Reachable, credentials
+  API_TRIES=2
+  api GET "/api/prism/$PRISM_API/config/categories?\$limit=1"
+  case $CODE in
+    000) result fail reach "$BASE: $(no_answer)"; check_report "$json"; return 1 ;;
+    401) result ok reach "$BASE answers"; result fail credentials "Prism rejected the API key or password (HTTP 401)"; check_report "$json"; return 1 ;;
+    *) result ok reach "$BASE answers" ;;
+  esac
+  # 4. Each v4 API the build and the tags use
+  local api_ok=true pair name path denied=()
+  for pair in "categories|/api/prism/$PRISM_API/config/categories" "images|/api/vmm/$VMM_API/content/images" \
+              "clusters|/api/clustermgmt/$CLUSTER_API/config/clusters" "subnets|/api/networking/$NETWORK_API/config/subnets"; do
+    name=${pair%%|*}; path=${pair#*|}
+    api GET "$path?\$limit=1"
+    if ok; then continue; fi
+    api_ok=false
+    case $CODE in
+      403) denied+=("$name") ;;
+      404) result fail api "the v4 $name API ($path) is not on this Prism Central" ;;
+      *) result fail api "$name: $(api_error)" ;;
+    esac
+  done
+  [[ ${#denied[@]} -eq 0 ]] || result fail credentials "the account may not view $(IFS=,; echo "${denied[*]}" | sed 's/,/, /g') (HTTP 403); it needs View on categories, images, clusters and subnets"
+  if [[ $api_ok != true ]]; then check_report "$json"; return 1; fi
+  result ok credentials "the account can view categories, images, clusters and subnets"
+  result ok api "v4 categories, images, clusters and subnets APIs answer"
+  # 5-6. Cluster and subnet from the var file
+  rows=$(list_all "/api/clustermgmt/$CLUSTER_API/config/clusters" | jq -r --arg n "$cluster" '.[] | select(.name == $n) | .extId')
+  n=$(grep -c . <<<"$rows" || true)
+  case $n in
+    1) cid=$rows; result ok cluster "$cluster found" ;;
+    0) cid=""; result fail cluster "no cluster named '$cluster' (cluster_name in the var file)" ;;
+    *) cid=""; result fail cluster "$n clusters are named '$cluster'" ;;
+  esac
+  rows=$(list_all "/api/networking/$NETWORK_API/config/subnets" | jq -c --arg n "$subnet" '[.[] | select(.name == $n)]')
+  n=$(jq length <<<"$rows")
+  # Same subnet name on several clusters is normal; only the build cluster's counts.
+  # (Kept as is when Prism doesn't say which cluster a subnet is on.)
+  [[ $n -le 1 || -z $cid ]] || { rows=$(jq -c --arg c "$cid" '[.[] | select(.clusterReference == $c)] as $m | if ($m | length) > 0 then $m else . end' <<<"$rows"); n=$(jq length <<<"$rows"); }
+  case $n in
+    1) result ok subnet "$subnet found${cid:+ on $cluster}" ;;
+    0) result fail subnet "no subnet named '$subnet'${cid:+ on $cluster} (subnet_name in the var file)" ;;
+    *) result fail subnet "$n subnets are named '$subnet'${cid:+ on $cluster}; rename one so the build picks the right network" ;;
+  esac
+  # 7-8. Categories for each stream (created if missing), and stream health
+  if [[ ${#streams[@]} -gt 0 ]]; then load_images; fi
+  for s in "${streams[@]}"; do
+    if ! (load_stream "$s" create) 2>"$WORK/ensure.err"; then
+      result fail categories "$s: $(grep -o 'ERROR: .*' "$WORK/ensure.err" | head -1 | cut -c8-) (the account needs Create Category)"; continue
+    fi
+    n=$(grep -c 'ready$' "$WORK/ensure.err" || true)
+    if [[ $n -gt 0 ]]; then result ok categories "$s: created $n missing categories"; else result ok categories "$s: categories exist"; fi
+    load_stream "$s"
+    n=$(holders "$CAT_LATEST" | grep -c . || true)
+    if [[ $n -gt 1 ]]; then result fail stream "$s: $n images carry $s-latest (an interrupted promote or rollback); re-run it"
+    elif [[ $n -eq 0 ]]; then result ok stream "$s: no latest image yet"
+    else result ok stream "$s: latest is $(holders "$CAT_LATEST" | cut -f1)"; fi
+  done
+  result skip download "not checked: whether Prism Central can download base_image_url"
+  result skip "image update" "not checked without changing an image: View/Update/Delete Image permission (first promote shows it)"
+  check_report "$json"
+}
+
 cmd=${1:-}; shift || true
 case $cmd in
   latest|list|ensure|rollback) [[ $# -eq 1 ]] || usage ;;
   promote) [[ $# -eq 2 || ( $# -eq 3 && $3 == --force ) ]] || usage ;;
   delete) [[ $# -eq 1 ]] || usage ;;
+  check) cmd_check "$@"; exit ;;
   *) usage ;;
 esac
 setup_connection

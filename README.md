@@ -332,6 +332,13 @@ minute, then re-run it). `list <stream>` shows every image of a stream with its 
 `tools/ImageChannel.ps1` takes the same commands on Windows. Both read the credentials and the
 Prism Central address the same way the build does.
 
+`check [stream...]` tells you whether a Prism Central is ready to build on before you spend
+an hour finding out: it reaches it, tests the credentials and the v4 APIs, finds the var
+file's cluster and subnet (exactly one of each), creates the stream's categories if they are
+missing, and fails if a stream has two latest images. Each line is `ok`, `fail` with the fix,
+or `skip` for what can't be tested without changing anything (whether Prism can download the
+base image, and image update permission). Exit 0 ready, 1 not.
+
 The Prism account needs View and Create Category, and View, Update and Delete Image, on top of
 what the build needs. If the build is interrupted halfway, re-running the same command fixes
 the tags; [DESIGN](docs/DESIGN.md#image-channels) has the details.

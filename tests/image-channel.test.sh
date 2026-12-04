@@ -115,13 +115,75 @@ run_suite() {
   stop_mock
 }
 
+# check_suite TOOL...: the readiness check. TOOL takes the var file then the command.
+check_suite() {
+  local -a ic=("$@")
+  local vf=$WORK/site.pkrvars.hcl
+  printf 'nutanix_endpoint = "pc.example.invalid"\ncluster_name     = "cluster-01"\nsubnet_name      = "build-subnet"\n' > "$vf"
+  start_mock '{"categories": [], "images": []}'
+  t "check: ready, creates the stream's categories" 0 "${ic[@]}" "$vf" check $S
+  is "check: categories created" "3 1" "$(curl -fs "$NUTANIX_API_BASE/mock/state" | jq '.categories | length') $(grep -c 'created 3' "$WORK/out")"
+  t "check again: nothing to create" 0 "${ic[@]}" "$vf" check $S
+  is "check again: categories exist" 1 "$(grep -c 'categories exist' "$WORK/out")"
+  t "check --json" 0 "${ic[@]}" "$vf" check --json $S
+  is "check --json: no fail, two skips" "0 2" "$(jq '[.[] | select(.status == "fail")] | length' "$WORK/out") $(jq '[.[] | select(.status == "skip")] | length' "$WORK/out")"
+  t "check without streams" 0 "${ic[@]}" "$vf" check
+  t "check: invalid stream refused" 1 "${ic[@]}" "$vf" check Rocky10
+
+  printf 'cluster_name = "cluster-01"\n' > "$WORK/partial.hcl"
+  t "check: missing subnet_name" 1 "${ic[@]}" "$WORK/partial.hcl" check
+  is "check: names what is missing" 1 "$(grep -c 'not set: subnet_name' "$WORK/out")"
+  sed 's/cluster-01/cluster-99/' "$vf" > "$WORK/badcluster.hcl"
+  t "check: unknown cluster" 1 "${ic[@]}" "$WORK/badcluster.hcl" check
+  is "check: says which cluster" 1 "$(grep -c "no cluster named 'cluster-99'" "$WORK/out")"
+  fault '{"auth": 401}'
+  t "check: bad key (401)" 1 "${ic[@]}" "$vf" check
+  is "check: says credentials" 1 "$(grep -c 'rejected the API key' "$WORK/out")"
+  fault '{"auth": 403}'
+  t "check: no view rights (403)" 1 "${ic[@]}" "$vf" check
+  is "check: says permission" 1 "$(grep -c 'may not view' "$WORK/out")"
+  fault '{"no_api": "subnets"}'
+  t "check: subnets API missing (404)" 1 "${ic[@]}" "$vf" check
+  is "check: names the API" 1 "$(grep -c 'v4 subnets API' "$WORK/out")"
+  fault '{"no_category_create": true}'
+  t "check: may not create categories" 1 "${ic[@]}" "$vf" check rocky10-cis-l2
+  is "check: says Create Category" 1 "$(grep -c 'needs Create Category' "$WORK/out")"
+  fault '{}'
+  stop_mock
+
+  # Duplicate subnet names: fine across clusters, a failure on the build cluster.
+  start_mock '{"clusters": [{"extId": "c1", "name": "cluster-01"}, {"extId": "c2", "name": "cluster-02"}],
+    "subnets": [{"name": "build-subnet", "clusterReference": "c1"}, {"name": "build-subnet", "clusterReference": "c2"}]}'
+  t "check: same subnet name on another cluster is fine" 0 "${ic[@]}" "$vf" check
+  stop_mock
+  start_mock '{"subnets": [{"name": "build-subnet"}, {"name": "build-subnet"}]}'
+  t "check: duplicate subnet fails" 1 "${ic[@]}" "$vf" check
+  is "check: says rename" 1 "$(grep -c 'rename one' "$WORK/out")"
+  stop_mock
+
+  # Two images carrying latest (an interrupted promote) fail the check.
+  start_mock '{"categories": [{"extId": "s", "key": "image-stream", "value": "'$S'"}, {"extId": "l", "key": "image-channel", "value": "'$S'-latest"}, {"extId": "r", "key": "image-channel", "value": "'$S'-revoked"}],
+    "images": [{"name": "img-a", "categoryExtIds": ["s", "l"]}, {"name": "img-b", "categoryExtIds": ["s", "l"]}]}'
+  t "check: two latest fails" 1 "${ic[@]}" "$vf" check $S
+  is "check: says re-run" 1 "$(grep -c '2 images carry' "$WORK/out")"
+  stop_mock
+
+  local closed
+  closed=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
+  printf 'nutanix_endpoint = "127.0.0.1"\nnutanix_port = %s\ncluster_name = "c"\nsubnet_name = "s"\n' "$closed" > "$WORK/unreach.hcl"
+  NUTANIX_API_BASE="" t "check: unreachable Prism Central" 1 "${ic[@]}" "$WORK/unreach.hcl" check
+  is "check: says connection refused" 1 "$(grep -c 'connection refused' "$WORK/out")"
+}
+
 for tool in bash pwsh; do
   [[ $which_tools == all || $which_tools == "$tool" ]] || continue
   case $tool in
-    bash) echo "tools/image-channel.sh"; run_suite bash "$ROOT/tools/image-channel.sh" ;;
+    bash) echo "tools/image-channel.sh"; run_suite bash "$ROOT/tools/image-channel.sh"
+          check_suite bash "$ROOT/tools/image-channel.sh" --var-file ;;
     pwsh)
       if ! command -v pwsh >/dev/null; then echo "pwsh not installed, PowerShell port not tested"; continue; fi
-      echo "tools/ImageChannel.ps1"; run_suite pwsh -NoProfile -File "$ROOT/tools/ImageChannel.ps1" ;;
+      echo "tools/ImageChannel.ps1"; run_suite pwsh -NoProfile -File "$ROOT/tools/ImageChannel.ps1"
+      check_suite pwsh -NoProfile -File "$ROOT/tools/ImageChannel.ps1" -VarFile ;;
   esac
 done
 summary

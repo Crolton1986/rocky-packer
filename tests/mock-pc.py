@@ -9,6 +9,12 @@ so tests can read it. Faults are set with POST /mock/faults (JSON), cleared with
     fail_put       image name: PUT on it fails (task FAILED)
     down_after_puts n: after n successful PUTs every API call answers 503
     etag_race_once image name: the first PUT on it gets 412 (someone else changed it)
+    auth           401 or 403: every API call answers with it
+    no_api         "clusters" | "subnets" | ...: that list answers 404 (API not installed)
+    no_category_create true: POST categories answers 403
+
+STATE_FILE may also hold "clusters" and "subnets"; without them there is one cluster
+"cluster-01" and one subnet "build-subnet" on it, the names the tests' var files use.
 
 POST /mock/images {"name": ...} adds an untagged image, as a Packer build would.
 Plain HTTP on 127.0.0.1 only. Not a model of Prism beyond what the tests need.
@@ -29,12 +35,18 @@ with open(STATE_FILE, encoding="utf-8") as f:
     STATE = json.load(f)
 STATE.setdefault("categories", [])
 STATE.setdefault("images", [])
+if "clusters" not in STATE:
+    STATE["clusters"] = [{"extId": str(uuid.uuid4()), "name": "cluster-01"}]
+if "subnets" not in STATE:
+    STATE["subnets"] = [{"extId": str(uuid.uuid4()), "name": "build-subnet",
+                         "clusterReference": STATE["clusters"][0]["extId"]}]
 FAULTS = {}
 TASKS = {}
 PUTS = {"count": 0}
 CAT = "/api/prism/v4.0/config/categories"
 IMG = "/api/vmm/v4.0/content/images"
 TASK = "/api/prism/v4.0/config/tasks/"
+LISTS = {"/api/clustermgmt/v4.0/config/clusters": "clusters", "/api/networking/v4.0/config/subnets": "subnets"}
 
 
 def save():
@@ -118,6 +130,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(201, img)
         if not self.authorized():
             return None
+        if FAULTS.get("auth"):
+            return self.error(int(FAULTS["auth"]), "mock: auth fault")
         if self.down():
             return self.error(503, "mock: service down")
         if method in ("POST", "PUT", "DELETE") and not self.headers.get("Ntnx-Request-Id"):
@@ -128,6 +142,14 @@ class Handler(BaseHTTPRequestHandler):
             return self.error(400, str(e))
 
     def dispatch(self, method, path, q):
+        name = LISTS.get(path) or {CAT: "categories", IMG: "images"}.get(path)
+        if name and name == FAULTS.get("no_api"):
+            return self.error(404, "mock: no such API")
+        if path in LISTS and method == "GET":
+            items, total = page(STATE[LISTS[path]], q)
+            return self.reply(200, {"data": items, "metadata": {"totalAvailableResults": total}})
+        if path == CAT and method == "POST" and FAULTS.get("no_category_create"):
+            return self.error(403, "mock: may not create categories")
         if path == CAT and method == "GET":
             items, total = page(odata_filter(STATE["categories"], q.get("$filter", [""])[0]), q)
             return self.reply(200, {"data": items, "metadata": {"totalAvailableResults": total}})

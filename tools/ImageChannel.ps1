@@ -9,6 +9,7 @@
   ./tools/ImageChannel.ps1 [-VarFile FILE] rollback STREAM
   ./tools/ImageChannel.ps1 [-VarFile FILE] ensure   STREAM
   ./tools/ImageChannel.ps1 [-VarFile FILE] delete   IMAGE_NAME
+  ./tools/ImageChannel.ps1 [-VarFile FILE] check    [--json] [STREAM...]
 
   Exit: 0 ok, 1 error, 2 no image carries STREAM-latest, 3 several do (re-run the
   promotion), 64 usage. Credentials and address as for build.ps1. See README.md,
@@ -26,6 +27,14 @@ Import-Module (Join-Path $PSScriptRoot 'ImageChannel.psm1') -Force
 
 function Show-Usage { Get-Help $PSCommandPath -Full | Out-String | Write-Host; exit 64 }
 $counts = @{ latest = 1; list = 1; ensure = 1; rollback = 1; delete = 1; promote = 2 }
+if ($Command -eq 'check') {
+  $json = $Rest -contains '--json'
+  try { $r = Test-IcReady -VarFile $VarFile -Streams @($Rest | Where-Object { $_ -and $_ -ne '--json' }) }
+  catch { [Console]::Error.WriteLine('image-channel: ERROR: ' + $_.Exception.Message); exit 1 }
+  if ($json) { ConvertTo-Json -InputObject @($r.Results) -Depth 4 }
+  else { $r.Results | ForEach-Object { '  {0,-5}  {1,-12}  {2}' -f $_.status, $_.name, $_.detail } }
+  exit $(if ($r.Ready) { 0 } else { 1 })
+}
 if (-not $counts.ContainsKey("$Command")) { Show-Usage }
 # --force (the bash spelling) or -Force both work.
 $args_ = @($Rest | Where-Object { $_ -and $_ -ne '--force' })
