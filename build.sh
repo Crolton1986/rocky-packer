@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 # Build, publish and verify the Rocky Linux 10 CIS image on Nutanix AHV.
 #
-#   ./build.sh [-var-file FILE] [--skip-verify] [--verify-only IMAGE_NAME]
+#   ./build.sh [-var-file FILE] [--skip-verify] [--verify-only IMAGE_NAME] [--no-promote] [--keep-failed]
 #   CIS_LEVEL=2 ./build.sh ...   # overrides cis_level from the var file
-#   ./build.sh --lint      # fmt, validate and shellcheck only; no Nutanix access needed
+#   ./build.sh --lint      # fmt, validate, shellcheck and tests only; no Nutanix access needed
+#   ./build.sh -var-file FILE --rollback STREAM   # move STREAM-latest back one image
 #
-# Needs: bash, curl, gpg, ssh-keygen, unzip, sha256sum. Credentials come from the
+# After verify passes the image is promoted: tagged STREAM-latest (README, "Image channels").
+# Needs: bash, curl, gpg, jq, ssh-keygen, unzip, sha256sum. Credentials come from the
 # environment: NUTANIX_API_KEY (service account) or NUTANIX_USERNAME and NUTANIX_PASSWORD.
 # The Prism Central address goes in the var file (nutanix_endpoint) or NUTANIX_ENDPOINT.
 set -Eeuo pipefail
@@ -26,18 +28,24 @@ step() { STEP=$*; printf -- '--> %s\n' "$*" >&2; }
 trap 'printf "ERROR: line %s: %s (exit %s)\n       while: %s\n" "$LINENO" "$BASH_COMMAND" "$?" "$STEP" >&2' ERR
 need() { command -v "$1" >/dev/null || die "$1 is required"; }
 
-var_file=""; skip_verify=false; verify_only=""; lint=false
+var_file=""; skip_verify=false; verify_only=""; lint=false; promote=true; keep_failed=false
+stream_arg=""; rollback=""
 while [[ $# -gt 0 ]]; do
   case $1 in
     -var-file|--var-file) var_file=$(cd "$(dirname "$2")" && pwd)/$(basename "$2"); shift 2 ;;
     --skip-verify) skip_verify=true; shift ;;
     --verify-only) verify_only=$2; shift 2 ;;
     --lint) lint=true; shift ;;
-    -h|--help) sed -n '2,8p' "$0"; exit 0 ;;
+    --no-promote) promote=false; shift ;;
+    --keep-failed) keep_failed=true; shift ;;
+    --stream) stream_arg=$2; shift 2 ;;
+    --rollback) rollback=$2; shift 2 ;;
+    -h|--help) sed -n '2,11p' "$0"; exit 0 ;;
     *) die "unknown argument $1" ;;
   esac
 done
-for t in curl gpg ssh-keygen unzip sha256sum; do need "$t"; done
+for t in curl gpg jq ssh-keygen unzip sha256sum; do need "$t"; done
+CHANNEL=$ROOT/tools/image-channel.sh
 
 # Service accounts authenticate with an API key. The Nutanix plugin takes it as the
 # password with the fixed username X-ntnx-api-key.
@@ -47,7 +55,26 @@ if [[ -n ${NUTANIX_API_KEY:-} ]]; then
 fi
 
 WORK=$(mktemp -d)
-trap 'rm -rf "$WORK" "$OUT/.keys"' EXIT
+BUILT_IMAGE=""; VERIFYING=false; PROMOTED=""; IMAGE_STREAM=""; IMAGE_NAME=""
+# channel ARGS...: run tools/image-channel.sh against the same Prism Central as Packer.
+channel() { "$CHANNEL" ${var_file:+--var-file "$var_file"} "$@"; }
+# A build that published an image and then failed verify (or was stopped during it) deletes
+# that image, so only verified images stay in Prism. --keep-failed keeps it for debugging.
+on_exit() {
+  local rc=$?
+  if [[ $rc -ne 0 && $VERIFYING == true && -n $BUILT_IMAGE ]]; then
+    if [[ $keep_failed == true ]]; then
+      log "kept $BUILT_IMAGE, which did not pass verify (--keep-failed)"
+    elif channel delete "$BUILT_IMAGE"; then
+      log "deleted $BUILT_IMAGE, which did not pass verify"
+    else
+      log "could not delete $BUILT_IMAGE; remove it in Prism (Images) or with: tools/image-channel.sh delete $BUILT_IMAGE"
+    fi
+  fi
+  rm -rf "$WORK" "$OUT/.keys"
+  exit "$rc"
+}
+trap on_exit EXIT
 
 # explain_failure WHAT RC LOGFILE: say what failed, the last Packer step reached, the
 # error lines, and the Nutanix permission or setting that usually causes them.
@@ -205,11 +232,38 @@ run_build() {
     -var "rocky_minor=$ROCKY_MINOR" -var "image_date=$date" -var "image_time=$time" "$ROOT/packer/build"
   IMAGE_NAME=$(grep -oE '"image_name": *"[^"]+"' "$OUT/packer-manifest.json" | tail -1 | cut -d'"' -f4)
   [[ -n $IMAGE_NAME ]] || die "image name not found in packer-manifest.json"
-  log "published $IMAGE_NAME"
+  BUILT_IMAGE=$IMAGE_NAME
+  IMAGE_STREAM=$(jq -r '.builds[-1].custom_data.image_stream // empty' "$OUT/packer-manifest.json")
+  [[ -n $IMAGE_STREAM ]] || die "image_stream not found in packer-manifest.json"
+  log "published $IMAGE_NAME (stream $IMAGE_STREAM)"
+}
+
+# Stream for --verify-only, where there is no fresh manifest: --stream, else image_stream from
+# the var file, else the template default. Keep the default in step with variables.pkr.hcl.
+default_stream() {
+  local s level
+  [[ -z $stream_arg ]] || { printf '%s' "$stream_arg"; return; }
+  level=${CIS_LEVEL:-}
+  [[ -n $level || -z $var_file ]] || level=$(sed -nE 's/^[[:space:]]*cis_level[[:space:]]*=[[:space:]]*([12]).*/\1/p' "$var_file" | tail -1)
+  [[ -z $var_file ]] || s=$(sed -nE 's/^[[:space:]]*image_stream[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' "$var_file" | tail -1)
+  s=${s:-rocky10-cis-l{level\}}
+  printf '%s' "${s//\{level\}/${level:-1}}"
+}
+
+run_promote() {
+  if [[ $promote != true ]]; then PROMOTED="no (--no-promote)"; log "not promoting $IMAGE_NAME (--no-promote)"; return; fi
+  step "promoting $IMAGE_NAME to $IMAGE_STREAM-latest (Prism categories)"
+  if ! channel promote "$IMAGE_STREAM" "$IMAGE_NAME"; then
+    PROMOTED=failed
+    write_info
+    die "verify passed but promotion failed (see above). $IMAGE_NAME stays in Prism. Retry with: tools/image-channel.sh ${var_file:+--var-file $var_file }promote $IMAGE_STREAM $IMAGE_NAME"
+  fi
+  PROMOTED=yes
 }
 
 run_verify() {
   local a b
+  VERIFYING=true
   rm -rf "$OUT/verify"
   run_packer "installing Packer plugins for the verify template" init -upgrade "$ROOT/packer/verify"
   log_plugin_version
@@ -224,6 +278,7 @@ run_verify() {
   [[ -n $a && $a != "$b" ]] || die "clones share machine-id '$a'; generalize did not work"
   [[ $(cat "$OUT/verify/clone_a/hostkey") != $(cat "$OUT/verify/clone_b/hostkey") ]] \
     || die "clones share an SSH host key"
+  VERIFYING=false
   log "verify passed: both clones PASS, machine-ids and host keys differ"
 }
 
@@ -236,6 +291,8 @@ write_info() {
     echo "base_image=${BASE_NAME:-}"
     echo "base_image_sha256=${BASE_SHA:-}"
     echo "verify=$([[ $skip_verify == true ]] && echo skipped || echo passed)"
+    echo "image_stream=$IMAGE_STREAM"
+    echo "promoted=$PROMOTED"
   } > "$OUT/build-info.txt"
   (cd "$OUT" && find . -type f ! -name 'SHA256SUMS*' ! -path './.keys/*' -print0 | sort -z \
     | xargs -0 sha256sum > "$WORK/sums" && mv "$WORK/sums" SHA256SUMS)
@@ -262,13 +319,26 @@ run_lint() {
   cmp -s "$ROOT/packer/build/connection.pkr.hcl" "$ROOT/packer/verify/connection.pkr.hcl" \
     || die "packer/build/connection.pkr.hcl and packer/verify/connection.pkr.hcl differ"
   if command -v shellcheck >/dev/null; then
-    (cd "$ROOT" && shellcheck -x build.sh scripts/*/*.sh) && log "shellcheck OK"
+    (cd "$ROOT" && shellcheck -x build.sh scripts/*/*.sh tools/*.sh tests/*.sh) && log "shellcheck OK"
   else
     log "shellcheck not installed, skipped"
+  fi
+  if command -v python3 >/dev/null; then
+    step "lint: image channel tests against the mock Prism Central (tests/image-channel.test.sh)"
+    "$ROOT/tests/image-channel.test.sh" || die "image channel tests failed"
+    step "lint: build.sh and build.ps1 end to end with a fake packer (tests/wrapper.test.sh)"
+    "$ROOT/tests/wrapper.test.sh" || die "wrapper tests failed"
+  else
+    log "python3 not installed, image channel and wrapper tests skipped"
   fi
   log "lint passed"
 }
 
+if [[ -n $rollback ]]; then
+  step "rolling back $rollback"
+  channel rollback "$rollback"
+  exit 0
+fi
 mkdir -p "$OUT"
 ensure_packer
 check_plugin_constraint
@@ -277,9 +347,15 @@ if [[ $lint == true ]]; then run_lint; exit 0; fi
 make_key
 if [[ -n $verify_only ]]; then
   IMAGE_NAME=$verify_only
+  IMAGE_STREAM=$(default_stream)
 else
   resolve_base
   run_build
 fi
-[[ $skip_verify == true ]] || run_verify
+if [[ $skip_verify == true ]]; then
+  PROMOTED="no (verify skipped)"
+else
+  run_verify
+  run_promote
+fi
 write_info

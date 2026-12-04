@@ -130,3 +130,12 @@ Cause: `/tmp` is mounted `noexec` (CIS) from the first reboot on, and Packer's s
 provisioner uploads its script to `/tmp` and, by default, executes it directly. Every shell
 provisioner in the build template must set `execute_command` so the script runs through
 `bash` (`local.sudo_exec` or `local.user_exec`).
+
+## Image lookup exits 3: several images are latest
+
+`tools/image-channel.sh latest <stream>` exits 3 when more than one image carries
+`<stream>-latest`. That happens for a few seconds during every promotion, and stays that way
+if a promotion or rollback was interrupted. Retry after a minute. If it persists, re-run the
+promotion that was in progress (`promote <stream> <image>`, or `--rollback <stream>`); it
+finishes where it stopped. Don't fix it by hand in Prism unless you know which image should
+win.

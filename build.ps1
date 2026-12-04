@@ -17,6 +17,12 @@
   ./build.ps1 -VarFile .\site.pkrvars.hcl
 .EXAMPLE
   ./build.ps1 -Lint    # fmt and validate only, no Nutanix access needed
+.EXAMPLE
+  ./build.ps1 -VarFile .\site.pkrvars.hcl -Rollback rocky10-cis-l1   # move <stream>-latest back one image
+
+  After verify passes the image is promoted: tagged <stream>-latest in Prism (README,
+  "Image channels"). -NoPromote skips that. An image that fails verify is deleted unless
+  -KeepFailed.
 #>
 #Requires -Version 7.3
 [CmdletBinding()]
@@ -24,7 +30,11 @@ param(
   [string]$VarFile,
   [switch]$SkipVerify,
   [switch]$Lint,
-  [string]$VerifyOnly
+  [string]$VerifyOnly,
+  [switch]$NoPromote,
+  [switch]$KeepFailed,
+  [string]$Stream,     # stream for -VerifyOnly; default from the var file or the CIS level
+  [string]$Rollback
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -257,11 +267,24 @@ function Write-PluginVersion {
   Log "Nutanix plugin: $(if ($p) { $p -join ', ' } else { 'not found' })"
 }
 
+# Stream for -VerifyOnly, where there is no fresh manifest: -Stream, else image_stream from the
+# var file, else the template default. Keep the default in step with variables.pkr.hcl.
+function Get-DefaultStream {
+  if ($Stream) { return $Stream }
+  $level = $env:CIS_LEVEL
+  if (-not $level) { $level = Get-IcVarValue $VarFile 'cis_level' }
+  $s = Get-IcVarValue $VarFile 'image_stream'
+  if (-not $s) { $s = 'rocky10-cis-l{level}' }
+  $s.Replace('{level}', $(if ($level) { $level } else { '1' }))
+}
+
 function Get-VarFileArgs { if ($VarFile) { @("-var-file=$((Resolve-Path $VarFile).Path)") } else { @() } }
 
 # The key-to-password mapping below must not leak into the caller's shell, or the next run
 # sees both variables set. Restored in finally.
 $SavedUser = $env:NUTANIX_USERNAME; $SavedPass = $env:NUTANIX_PASSWORD
+Import-Module (Join-Path $Root 'tools/ImageChannel.psm1') -Force
+$script:BuiltImage = $null; $script:Verifying = $false; $script:Promoted = ''; $imageStream = ''
 $Work = Join-Path ([IO.Path]::GetTempPath()) ("rocky-packer-" + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory $Work | Out-Null
 try {
@@ -272,6 +295,11 @@ try {
     if ($env:NUTANIX_PASSWORD) { Die 'set NUTANIX_API_KEY or NUTANIX_PASSWORD, not both' }
     $env:NUTANIX_USERNAME = 'X-ntnx-api-key'
     $env:NUTANIX_PASSWORD = $env:NUTANIX_API_KEY
+  }
+  if ($Rollback) {
+    Set-Step "rolling back $Rollback"
+    $null = Invoke-IcRollback -Conn (New-IcConnection -VarFile $VarFile) -Stream $Rollback
+    return
   }
   $Gpg = Find-Gpg
   Log "gpg: $Gpg"
@@ -301,7 +329,7 @@ try {
   }
 
   if ($VerifyOnly) {
-    $imageName = $VerifyOnly; $base = $null
+    $imageName = $VerifyOnly; $base = $null; $imageStream = Get-DefaultStream
   } else {
     $base = Resolve-Base
     $now = (Get-Date).ToUniversalTime()
@@ -317,10 +345,14 @@ try {
     $manifest = Get-Content (Join-Path $Out 'packer-manifest.json') -Raw | ConvertFrom-Json
     $imageName = $manifest.builds[-1].custom_data.image_name
     if (-not $imageName) { Die 'image name not found in packer-manifest.json' }
-    Log "published $imageName"
+    $script:BuiltImage = $imageName
+    $imageStream = $manifest.builds[-1].custom_data.image_stream
+    if (-not $imageStream) { Die 'image_stream not found in packer-manifest.json' }
+    Log "published $imageName (stream $imageStream)"
   }
 
   if (-not $SkipVerify) {
+    $script:Verifying = $true
     Remove-Item (Join-Path $Out 'verify') -Recurse -Force -ErrorAction SilentlyContinue
     Invoke-Native $Packer @('init', '-upgrade', (Join-Path $Root 'packer/verify')) 'installing Packer plugins for the verify template'
     Write-PluginVersion
@@ -338,14 +370,28 @@ try {
     $ka = (Get-Content (Join-Path $Out 'verify/clone_a/hostkey') -Raw).Trim()
     $kb = (Get-Content (Join-Path $Out 'verify/clone_b/hostkey') -Raw).Trim()
     if ($ka -eq $kb) { Die 'clones share an SSH host key' }
+    $script:Verifying = $false
     Log 'verify passed: both clones PASS, machine-ids and host keys differ'
+    if ($NoPromote) { $script:Promoted = 'no (-NoPromote)'; Log "not promoting $imageName (-NoPromote)" }
+    else {
+      Set-Step "promoting $imageName to $imageStream-latest (Prism categories)"
+      try { Invoke-IcPromote -Conn (New-IcConnection -VarFile $VarFile) -Stream $imageStream -Name $imageName }
+      catch {
+        $script:Promoted = 'failed'
+        $vf = if ($VarFile) { "-VarFile $VarFile " } else { '' }
+        Die "verify passed but promotion failed: $($_.Exception.Message). $imageName stays in Prism. Retry with: ./tools/ImageChannel.ps1 ${vf}promote $imageStream $imageName"
+      }
+      $script:Promoted = 'yes'
+    }
   }
+  else { $script:Promoted = 'no (verify skipped)' }
 
   Set-Step 'writing build-info.txt and SHA256SUMS'
   $info = @("image_name=$imageName", "packer=$(& $Packer version | Select-Object -First 1)")
   $info += (& $Packer plugins installed) | ForEach-Object { "plugin=$_" }
   if ($base) { $info += "base_image=$($base.Name)", "base_image_sha256=$($base.Sha)" }
   $info += "verify=$(if ($SkipVerify) { 'skipped' } else { 'passed' })"
+  $info += "image_stream=$imageStream", "promoted=$script:Promoted"
   Set-Content (Join-Path $Out 'build-info.txt') $info
   $sums = Get-ChildItem $Out -Recurse -File | Where-Object { $_.FullName -notmatch '[\\/]\.keys[\\/]' -and $_.Name -ne 'SHA256SUMS' } |
     Sort-Object FullName | ForEach-Object {
@@ -365,6 +411,15 @@ catch {
   $script:Failed = $true
 }
 finally {
+  # A build that published an image and then failed verify (or was stopped during it) deletes
+  # that image, so only verified images stay in Prism. -KeepFailed keeps it for debugging.
+  if ($script:Verifying -and $script:BuiltImage) {
+    if ($KeepFailed) { Log "kept $script:BuiltImage, which did not pass verify (-KeepFailed)" }
+    else {
+      try { Remove-IcImage -Conn (New-IcConnection -VarFile $VarFile) -Name $script:BuiltImage; Log "deleted $script:BuiltImage, which did not pass verify" }
+      catch { Log "could not delete $($script:BuiltImage): $($_.Exception.Message). Remove it in Prism (Images) or with: ./tools/ImageChannel.ps1 delete $script:BuiltImage" }
+    }
+  }
   $env:NUTANIX_USERNAME = $SavedUser; $env:NUTANIX_PASSWORD = $SavedPass
   Remove-Item $Work -Recurse -Force -ErrorAction SilentlyContinue
   Remove-Item (Join-Path $Out '.keys') -Recurse -Force -ErrorAction SilentlyContinue

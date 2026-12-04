@@ -37,6 +37,24 @@ variable "image_name" {
   }
 }
 
+variable "image_stream" {
+  type        = string
+  default     = "rocky10-cis-l{level}"
+  description = <<-EOT
+    Stream the image belongs to, for the image-channel tags in Prism (README, "Image channels"):
+    lowercase OS and major version, then the profile, hyphen separated. {level} becomes the CIS
+    level. After verify passes the image is tagged image-channel=<stream>-latest.
+  EOT
+  validation {
+    condition = (
+      can(regex("^[a-z][a-z0-9]*[0-9]-[a-z0-9]+(-[a-z0-9]+)*$", replace(var.image_stream, "{level}", "1")))
+      && length(replace(var.image_stream, "{level}", "1")) <= 40
+      && !can(regex("-(latest|revoked)$", var.image_stream))
+    )
+    error_message = "The image_stream must look like rocky10-cis-l1 (lowercase OS and major version, then the profile; letters, digits and hyphens, {level} allowed), at most 40 characters, and must not end in -latest or -revoked."
+  }
+}
+
 variable "image_date" {
   type        = string
   default     = ""

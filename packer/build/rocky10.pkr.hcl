@@ -6,8 +6,10 @@ locals {
   name_level = replace(local.name_minor, "{level}", "${var.cis_level}")
   name_date  = replace(local.name_level, "{date}", local.image_date)
   image_name = replace(local.name_date, "{time}", local.image_time)
-  build_dir  = "/home/packer/build"
-  repo_root  = abspath("${path.root}/../..")
+  # Stream for the image-channel tags; tools/image-channel.sh reads it from the manifest.
+  image_stream = replace(var.image_stream, "{level}", "${var.cis_level}")
+  build_dir    = "/home/packer/build"
+  repo_root    = abspath("${path.root}/../..")
 
   # Every provisioning script gets the same environment.
   build_env = [
@@ -155,6 +157,7 @@ build {
     strip_path = true
     custom_data = {
       image_name        = local.image_name
+      image_stream      = local.image_stream
       rocky_minor       = var.rocky_minor
       cis_level         = "${var.cis_level}"
       base_image_url    = var.base_image_url

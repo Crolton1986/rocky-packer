@@ -49,7 +49,7 @@ Your machine (or the Jenkins agent):
   The script uses the `gpg.exe` that ships with Git and the OpenSSH client built into
   Windows 10/11. Run everything below from **PowerShell 7** (`pwsh`), not the older
   "Windows PowerShell" 5.1.
-- Linux or macOS: `git`, `bash`, `curl`, `gpg`, `ssh-keygen`, `unzip`, `sha256sum`.
+- Linux or macOS: `git`, `bash`, `curl`, `gpg`, `jq`, `ssh-keygen`, `unzip`, `sha256sum`.
 
 You don't need to install Packer. The scripts download the newest release, check
 HashiCorp's signature on it and keep it in `.tools/` inside the repo.
@@ -179,15 +179,20 @@ What happens: Prism Central imports the base image, a temporary VM named
 `packer-rocky-10.x-cis-l1-YYYYMMDD-HHMM` boots, gets patched and hardened, and is captured as the
 image `rocky-10.x-cis-l1-YYYYMMDD-HHMM` (or your `image_name`). Then two test VMs (`packer-verify-a-...`,
 `packer-verify-b-...`) boot from the new image, get checked and are deleted. Plan for 30 to
-60 minutes. The run ends with `verify passed` and the image is ready in Prism under
-Images. If anything fails, the script stops with an error and Packer deletes its VMs.
+60 minutes. The run ends with `verify passed`, the image is tagged as the latest of its stream
+(see [Image channels](#image-channels)) and is ready in Prism under Images. If anything fails,
+the script stops with an error and Packer deletes its VMs. An image that fails verify is
+deleted too, so every image left in Prism passed it.
 
 Other modes:
 
 | Linux | Windows | What it does |
 |---|---|---|
 | `--skip-verify` | `-SkipVerify` | Build only, no test VMs |
-| `--verify-only <image>` | `-VerifyOnly <image>` | Test an existing image |
+| `--verify-only <image>` | `-VerifyOnly <image>` | Test an existing image, then promote it |
+| `--no-promote` | `-NoPromote` | Build and verify, but don't tag the image latest |
+| `--keep-failed` | `-KeepFailed` | Keep an image that fails verify, for troubleshooting |
+| `--rollback <stream>` | `-Rollback <stream>` | Move the latest tag back one image (needs the var file) |
 | `--lint` | `-Lint` | Format and validation checks only |
 
 ### Output
@@ -195,7 +200,8 @@ Other modes:
 ```
 output/
   packer-manifest.json        Packer manifest (image name, base image, CIS level)
-  build-info.txt              Packer and plugin versions actually used, base image, verify result
+  build-info.txt              Packer and plugin versions actually used, base image, verify result,
+                              stream and whether the image was promoted
   build/manifest.txt          OS, kernel, SSG/OpenSCAP versions, scan totals
   build/packages.tsv          every installed package and version
   build/oscap-report.html     CIS scan of the image (ARF XML next to it)
@@ -217,7 +223,7 @@ Jenkinsfile). Give it the label `packer-linux`, or change the label at the top o
 Jenkinsfile. The agent needs:
 
 - `git`, `bash`, `curl`, `gpg`, `ssh-keygen`, `unzip`, `sha256sum`. On Rocky or RHEL:
-  `dnf install -y git curl gnupg2 openssh-clients unzip`
+  `dnf install -y git curl gnupg2 jq openssh-clients unzip`
 - HTTPS to Prism Central (port 9440), `releases.hashicorp.com`, `checkpoint-api.hashicorp.com`,
   `api.github.com` and `github.com` (Packer plugin download), and `dl.rockylinux.org` (or your mirror)
 - SSH (port 22) to the build subnet, because Packer connects from the agent to the build VM
@@ -272,6 +278,59 @@ The Jenkinsfile sets `cron('H H 1 * *')`: once on the 1st of every month, at a t
 picks to spread load. Change that line to adjust it. Each run produces a new image named
 with that day's date; old images stay in Prism until you delete them.
 
+The `PROMOTE` parameter (on by default) tags the image latest after verify passes. For two
+Prism Centrals, make one job per Prism Central, each with its own `rocky-pkrvars` (and API
+key) credential. The tagging works the same on both.
+
+## Image channels
+
+Every image has a unique dated name, so consumers need a fixed way to ask "which image do I
+deploy?" That answer lives in Prism categories, set by the build and kept separately on each
+Prism Central:
+
+| Category | Value | On which images |
+|---|---|---|
+| `image-stream` | `rocky10-cis-l1` | every image of that stream that passed verify |
+| `image-channel` | `rocky10-cis-l1-latest` | the one image to deploy |
+| `image-channel` | `rocky10-cis-l1-revoked` | images taken back by a rollback |
+
+The stream is `image_stream` from the var file (default `rocky10-cis-l{level}`, so
+`rocky10-cis-l1` or `rocky10-cis-l2`). Another OS or profile only needs its own stream name.
+
+**Promotion** happens on its own after verify passes: the new image gets the `-latest` tag
+first, then the old one loses it. If tagging fails, the old image stays latest and the build
+fails.
+
+**Rollback** is one command when the latest image turns out bad:
+
+```bash
+./build.sh -var-file site.pkrvars.hcl --rollback rocky10-cis-l1
+```
+
+```powershell
+./build.ps1 -VarFile .\site.pkrvars.hcl -Rollback rocky10-cis-l1
+```
+
+The bad image gets `-revoked` (and is kept, so you can find out what went wrong); the newest
+verified image before it gets `-latest`. A revoked image is never picked again unless you
+promote it with `--force`.
+
+**Looking it up** from a script, Terraform wrapper or pipeline:
+
+```bash
+tools/image-channel.sh --var-file site.pkrvars.hcl latest rocky10-cis-l1
+```
+
+It prints the image name and its UUID, tab-separated, and exits 0. Exit 2 means no image
+carries the tag, exit 3 means several do (a promotion is running or was interrupted: wait a
+minute, then re-run it). `list <stream>` shows every image of a stream with its state.
+`tools/ImageChannel.ps1` takes the same commands on Windows. Both read the credentials and the
+Prism Central address the same way the build does.
+
+The Prism account needs View and Create Category, and View, Update and Delete Image, on top of
+what the build needs. If the build is interrupted halfway, re-running the same command fixes
+the tags; [DESIGN](docs/DESIGN.md#image-channels) has the details.
+
 ## Variables
 
 Credentials come from the environment only: `NUTANIX_API_KEY` (service account) or
@@ -295,6 +354,7 @@ username `X-ntnx-api-key` and the key as the password, which is how the Nutanix 
 | `boot_type` | `uefi` | `legacy`, `uefi` or `secure_boot` |
 | `image_name` | `rocky-{minor}-cis-l{level}-{date}-{time}` | Image name; placeholders `{minor}`, `{level}`, `{date}`, `{time}` (UTC). A fixed name (no `{date}`/`{time}`) needs `force_deregister = true` to replace last month's image |
 | `force_deregister` | `false` | Replace an image with the same name instead of failing |
+| `image_stream` | `rocky10-cis-l{level}` | Stream for the [image channel](#image-channels) tags; `{level}` becomes the CIS level |
 | `enable_hooks` | `false` | Run `hooks/*.sh` before hardening, see [hooks/README.md](hooks/README.md) |
 | `nutanix_port` | `9440` | Prism Central port |
 | `nutanix_insecure` | `false` | Skip TLS verification of Prism Central |
@@ -334,6 +394,7 @@ provider "nutanix" {} # reads NUTANIX_ENDPOINT, NUTANIX_USERNAME, NUTANIX_PASSWO
 
 data "nutanix_cluster" "this" { name = "cluster-01" }
 data "nutanix_subnet" "this" { subnet_name = "app-subnet" }
+# The image tagged rocky10-cis-l1-latest: tools/image-channel.sh latest rocky10-cis-l1 | cut -f1
 data "nutanix_image" "rocky" { image_name = "rocky-10.3-cis-l1-20261202-1448" }
 
 resource "nutanix_virtual_machine" "app" {
@@ -363,7 +424,7 @@ resource "nutanix_virtual_machine" "app" {
 ## Repository layout
 
 ```
-build.sh, build.ps1       wrappers: Packer download, base image check, build, verify
+build.sh, build.ps1       wrappers: Packer download, base image check, build, verify, promote
 Jenkinsfile               monthly rebuild example
 packer/build/             image build template
 packer/verify/            two-clone verify template (creates no image)
@@ -373,6 +434,8 @@ scap/                     OpenSCAP tailoring, one file per CIS level
 cloud-init/               build-time and example user-data
 hooks/                    optional vendor hooks (off by default)
 keys/                     Rocky 10 and HashiCorp public signing keys
+tools/                    image channel tags (image-channel.sh, ImageChannel.ps1/.psm1)
+tests/                    image channel tests against a mock Prism Central
 docs/                     DESIGN, DEVIATIONS, PITFALLS
 ```
 

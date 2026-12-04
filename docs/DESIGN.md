@@ -30,8 +30,10 @@ build.sh / build.ps1
   5. packer build packer/verify
        two VMs from the new image, example user-data with hostnames verify-a / verify-b
        scripts/verify/checks.sh on each, OpenSCAP report, results downloaded, no image made
-  6. Wrapper fails unless both clones PASS and their machine-ids and host keys differ
-  7. build-info.txt and SHA256SUMS over everything in output/
+  6. Wrapper fails unless both clones PASS and their machine-ids and host keys differ;
+     on failure it deletes the image it just published (--keep-failed keeps it)
+  7. Promote: tools/image-channel.sh tags the image <stream>-latest (below)
+  8. build-info.txt and SHA256SUMS over everything in output/
 ```
 
 ## Base: GenericCloud image vs ISO plus kickstart
@@ -108,3 +110,106 @@ Verify must run against the published image, after the build finished, and must 
 create an image of its own (`image_skip = true`). Keeping it in `packer/verify/` means it
 can also run alone (`--verify-only`) against any older image. The connection variables are
 duplicated in both directories as identical files; `build.sh --lint` fails if they drift.
+
+## Image channels
+
+### The tags
+
+| Category | Value | Meaning |
+|---|---|---|
+| `image-stream` | `<stream>` | passed verify for this stream |
+| `image-channel` | `<stream>-latest` | the one image to deploy |
+| `image-channel` | `<stream>-revoked` | taken back by a rollback |
+
+`<stream>` comes from the build definition (`image_stream`, default `rocky10-cis-l{level}`): the
+OS and major version, then the profile. The tools treat it as an opaque name, so a new OS or
+profile needs no change to the tagging code. Valid names match
+`^[a-z][a-z0-9]*[0-9]-[a-z0-9]+(-[a-z0-9]+)*$`, are at most 40 characters and don't end in
+`-latest` or `-revoked`, so no stream name can be mistaken for a tag of another stream.
+
+Rule: `<stream>-latest` sits on the newest image that has `image-stream=<stream>` and isn't
+revoked. A lookup is one exact category match. One image means success; zero or several
+images is a failure, with exit codes 2 and 3.
+
+### Why "latest" means this
+
+HCP Packer's `latest` channel, Google Cloud image families and Azure Compute Gallery's
+`latest` all resolve to the newest image that hasn't been revoked, deprecated or excluded,
+and roll back by marking the bad image. We use the word the same way, so after a rollback the
+tagged image is still, truthfully, the latest image we stand behind. Unlike those, the
+pointer is a stored tag, not computed at lookup time. A computed lookup always returns
+something, so it can't say "there are two"; a stored tag can.
+
+### Why one composite key, not os/profile/state categories
+
+With separate `os`, `profile` and `state` categories, "latest Rocky 10 CIS L1" is an
+intersection of three tags. Whether Prism can filter images on several categories at once
+depends on the API version, and a bare `state=latest` doesn't say which stream it belongs
+to. A single key and value is one exact match on any Prism Central.
+
+### Why a separate step, not the Packer plugin
+
+The Nutanix plugin can attach categories that already exist to the image it creates
+(`image_categories`). It can't take a tag off another image, which promotion has to do, and
+it runs before verify, so a tag it set would mark images that never passed. Promotion is a
+v4 API step after verify (`/api/prism/v4.0/config/categories`,
+`/api/vmm/v4.0/content/images/{extId}`).
+Each image update is a GET for the ETag, then a PUT of the whole image with `If-Match` and a
+new `Ntnx-Request-Id`, then polling the returned task. One PUT changes all of one image's
+categories at once. A 412 (someone else changed the image) is re-read and retried. Images
+are listed and their `categoryExtIds` checked by the tool, so nothing depends on which
+fields Prism lets `$filter` use.
+
+Category IDs differ between Prism Centrals, so the tool always looks them up by key and
+value, and creates missing ones (a create that loses a race is followed by a re-read). Both
+Prism Centrals run the same code; each keeps its own tags, and each build promotes on the
+Prism Central it built on.
+
+### Order of operations
+
+Promote N: tag N `image-stream` and `-latest` (one PUT), then remove `-latest` from the
+old image. Rollback: tag the fallback image `-latest`, then swap `-latest` for `-revoked`
+on the bad one. Adding first means:
+
+- If the add fails, nothing has changed. The old image is still latest and the build fails.
+- If the removal fails, the tool removes the tag it just added and fails, so the old image is
+  again the only latest.
+- If the run dies between the two (Prism unreachable, job killed), two images carry
+  `-latest`. Lookups fail with exit 3 rather than returning nothing or a wrong image, and
+  re-running the same promote or rollback finishes the job.
+
+The proposal this replaced removed the old tag first. Then a failure or interruption left no
+image tagged, and lookups silently found nothing.
+
+### When things are interrupted
+
+| Stopped during | State left | What to do |
+|---|---|---|
+| build or verify | a new image with no tags (deleted if verify ran and failed) | nothing; it is never selected |
+| creating categories | some categories exist | re-run; existing ones are reused |
+| promote/rollback, after the add | two images carry `-latest`, lookups exit 3 | re-run the same command |
+| promote/rollback, after both steps | done | nothing |
+
+There is no lock between two promotions of the same stream on the same Prism Central at the
+same time; Prism has nothing to lock with. Jenkins runs one build per job at a time; don't
+promote the same stream from two places at once.
+
+### Credentials
+
+The tools use the build's credentials, from the environment: `NUTANIX_API_KEY` (sent as the
+`X-ntnx-api-key` header) or `NUTANIX_USERNAME` and `NUTANIX_PASSWORD`. The address comes from
+the var file. The bash tool passes credentials to curl through a private config file, not on
+the command line. The account needs View and Create Category, and View, Update and Delete
+Image.
+
+### Testing
+
+`tests/mock-pc.py` stands in for the part of the v4 API the tools use (categories, image
+list/get/put/delete with ETags, tasks) and can fail a given image's update, answer 412 once,
+or go away after N updates. `tests/image-channel.test.sh` runs the same 66 cases against the
+bash and PowerShell tools: promotion, re-runs, rollbacks down to the last image, forced
+re-promotion, every failure path, an interruption followed by a re-run, paging past 100
+images, two streams side by side. `tests/wrapper.test.sh` runs `build.sh` and `build.ps1`
+end to end with a fake `packer` against the same mock: promotion, failed verify (image
+deleted, or kept with `--keep-failed`), `--no-promote`, a failed promotion, rollback.
+`build.sh --lint` and CI run both. None of this has run against a real Prism Central yet.
