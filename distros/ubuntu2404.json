@@ -1,0 +1,7 @@
+{
+  "id": "ubuntu2404",
+  "label": "Ubuntu 24.04 LTS",
+  "family": "ubuntu",
+  "method": "iso",
+  "supported": false
+}

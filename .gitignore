@@ -16,6 +16,9 @@ credentials*
 # Site hooks (examples stay tracked)
 hooks/*.sh
 
+# Local web UI settings and encrypted keys
+ui/data/
+
 # Build output and tools
 output/
 .tools/
@@ -24,3 +27,4 @@ crash.log
 *.tfstate
 *.tfstate.*
 .terraform/
+__pycache__/

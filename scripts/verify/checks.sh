@@ -39,7 +39,7 @@ c_sshd()       { local t; t=$(sshd -T 2>/dev/null)
 c_no_pw()      { local u; u=$(awk -F: '$2 !~ /^[!*]/ {print $1}' /etc/shadow | xargs); [[ -z $u ]] || { echo "$u"; return 1; }; }
 c_no_builduser() { ! id packer >/dev/null 2>&1; }
 c_dnf()        { dnf -q -y makecache >/dev/null && [[ -n $(dnf -q repolist --enabled) ]]; }
-c_repos()      { ! grep -RqE '^(baseurl|mirrorlist|metalink)=.*/10\.[0-9]+/' /etc/yum.repos.d; }
+c_repos()      { ! grep -RqE '^(baseurl|mirrorlist|metalink)=.*/[0-9]+\.[0-9]+/' /etc/yum.repos.d; }
 c_listeners()  { local l; l=$(ss -Htulpn | awk '$5 !~ /^(127\.|\[::1\]|::1)/ {print $1, $5, $7}' \
                    | grep -vE ':(22|68|546) ' | grep -v 'sshd' ); [[ -z $l ]] || { echo "$l"; return 1; }; }
 c_userns()     { (( $(sysctl -n user.max_user_namespaces) > 0 )) && [[ -x /usr/bin/newuidmap ]]; }
